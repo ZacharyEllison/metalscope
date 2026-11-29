@@ -330,6 +330,7 @@ local function start_live()
   end
   cmd[#cmd + 1] = base_url .. "/scope/api/live?client=" .. CLIENT .. "&experts=1&lens=1&writes=1"
   local id, err = maki.fn.jobstart(cmd, {
+    scope = "plugin",                                  -- the stream outlives the /scope command
     on_stdout = function(_, line)
       if type(line) ~= "string" then return end
       local payload = line:match("^data:%s*(.+)$")
