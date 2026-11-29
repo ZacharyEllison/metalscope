@@ -93,9 +93,10 @@ The example steers with `joyful`, a concept that ships with its texts. On our Ma
    it beside the same message answered unsteered. `/steer off` stops it.
 
 **With Maki** (install [Maki](https://maki.sh), then `metalscope maki install`): `/model` lists oMLX's models as
-`metalscope-omlx/...`; picking one starts it, and `/scope start | stop | status` drives the backend. Maki starts on
-the model named at install (`--model`, default `Swift-1.5-Qwen3.8-27B-4bit-MLX-vision`). This is the provider and
-launcher, not the dock.
+`metalscope-omlx/...`; picking one starts it, and `/scope start | stop | status` drives the backend. `/scope view`
+(or `<C-\>`) opens a live panel: the reply's tokens shaded by probability, the top alternatives, the experts each
+token used, and the deepest lens read. Maki starts on the model named at install (`--model`, default
+`Swift-1.5-Qwen3.8-27B-4bit-MLX-vision`).
 
 **Without Pi**, the same from the command line:
 

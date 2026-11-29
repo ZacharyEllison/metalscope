@@ -86,3 +86,11 @@ def test_cli_maki_install_honours_model_and_remove(maki):
     assert (maki / "state" / "maki" / "model").read_text() == "metalscope-omlx/Other-Model\n"
     cli.main(["maki", "remove"])
     assert not (_config(maki) / "lua" / "metalscope.lua").exists()
+
+
+def test_the_plugin_wires_the_live_view():
+    lua = (config.MAKI_PACKAGE / "metalscope.lua").read_text()
+    for needle in ("/scope/api/live", "x-scope-trace", "x-scope-trace-client", "status_segment", "open_win",
+                   "curl"):
+        assert needle in lua, needle
+    assert "run = true" in maki_install.PLUGIN_TOML       # the SSE reader is a curl job

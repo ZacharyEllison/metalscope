@@ -1,13 +1,18 @@
--- metalscope for Maki: oMLX's models in /model, the picked one started, and /scope.
+-- metalscope for Maki: oMLX's models in /model, the picked one started, /scope, and a live trace panel.
 --
 -- `metalscope maki install` (maki_install.py) writes this into ~/.config/maki/lua, the model snapshot into
 -- ~/.metalscope/maki.json, and Maki's saved model to the installed one. /model lists the snapshot's models as
--- metalscope-omlx/<id>; picking one runs `metalscope omlx <id>`, which loads it. /scope starts, stops or checks the
--- backend by hand (start also switches Maki to the model).
+-- metalscope-omlx/<id>; picking one runs `metalscope omlx <id>`, which loads it. /scope start, stop and check the
+-- backend by hand. /scope view (or <C-\>) opens a panel that follows the reply Maki is writing: each token's
+-- probability, the top alternatives, the experts it used, and the deepest lens read. It reads metalscope's
+-- /scope/api/live stream through curl, so the tokens arrive as the server produces them.
 
 local CONFIG_PATH = maki.fs.normalize("~/.metalscope/maki.json")
 local SETTINGS_PATH = maki.fs.normalize("~/.omlx/settings.json")
 local SLUG = "metalscope-omlx"
+local CLIENT = "maki"
+local PANEL_ROWS = 12
+local TEXT_ROWS = 6
 
 local function decode(text)
   if not text then return nil end
@@ -19,6 +24,8 @@ local cfg = decode(maki.fs.read(CONFIG_PATH)) or {}
 local omlx = cfg.omlx or {}
 local command = (type(cfg.command) == "string" and cfg.command ~= "") and cfg.command or "metalscope"
 local default_model = type(cfg.default_model) == "string" and cfg.default_model or nil
+local base_url = type(omlx.base_url) == "string" and omlx.base_url or "http://127.0.0.1:8000"
+base_url = base_url:gsub("/+$", "")
 
 local function argv(extra)
   local out = { command }
@@ -70,13 +77,15 @@ maki.provider.register({
   slug = SLUG,
   display_name = "metalscope (oMLX)",
   codec = "openai",
-  base_url = (omlx.base_url or "http://127.0.0.1:8000") .. "/v1",
+  base_url = base_url .. "/v1",
   family = "generic",
   models = rows,
   auth = function()
+    -- Trace this client's requests on demand and let /scope/api/live follow only them.
+    local headers = { ["x-scope-trace"] = "1", ["x-scope-trace-client"] = CLIENT }
     local key = omlx_key()
-    if key == "" then return { headers = {} } end
-    return { headers = { authorization = "Bearer " .. key } }
+    if key ~= "" then headers.authorization = "Bearer " .. key end
+    return { headers = headers }
   end,
 })
 
@@ -102,14 +111,278 @@ local function start_model(name)
   end)
 end
 
+-- -- the live trace panel ---------------------------------------------------------------------------------------------
+
+local live = { enabled = false, job = nil, tokens = {}, model = nil, done = false, started = nil, dirty = false,
+               looping = false, prefill = nil }
+local panel = { buf = nil, win = nil }
+
+local function probability_color(p)
+  if type(p) ~= "number" then return nil end
+  if p >= 0.8 then return "#7ec699" end
+  if p >= 0.5 then return "#e5c07b" end
+  return "#e06c75"
+end
+
+local function push_span(lines, cur, used, text, style, cols)
+  local width = maki.ui.display_width(text)
+  if used > 0 and used + width > cols then
+    lines[#lines + 1] = cur
+    cur, used = {}, 0
+  end
+  if width > cols then
+    text = maki.ui.truncate_text(text, cols)
+    width = maki.ui.display_width(text)
+  end
+  cur[#cur + 1] = { text, style }
+  return cur, used + width
+end
+
+local function split_newlines(text)
+  local pieces = {}
+  for piece in (text .. "\n"):gmatch("(.-)\n") do pieces[#pieces + 1] = piece end
+  if #pieces > 0 and pieces[#pieces] == "" then table.remove(pieces) end
+  return pieces
+end
+
+local function text_lines(cols)
+  local lines, cur, used = {}, {}, 0
+  local function flush()
+    lines[#lines + 1] = (#cur > 0) and cur or ""
+    cur, used = {}, 0
+  end
+  for _, token in ipairs(live.tokens) do
+    local color = probability_color(token.p)
+    local style = color and { fg = color } or "status_dim"
+    local pieces = split_newlines(token.text or "")
+    for k, piece in ipairs(pieces) do
+      if k > 1 then flush() end
+      if piece ~= "" then cur, used = push_span(lines, cur, used, piece, style, cols) end
+    end
+  end
+  if #cur > 0 then flush() end
+  local from = math.max(1, #lines - TEXT_ROWS + 1)
+  local tail = {}
+  for i = from, #lines do tail[#tail + 1] = lines[i] end
+  return tail
+end
+
+local function alternatives_line(token, cols)
+  if not token or type(token.alts) ~= "table" or #token.alts == 0 then return nil end
+  local parts = { { "alts ", "dim" } }
+  for i = 1, math.min(5, #token.alts) do
+    local alt = token.alts[i]
+    parts[#parts + 1] = { string.format("%s %.2f", tostring(alt[1]), tonumber(alt[2]) or 0), "status_dim" }
+    if i < math.min(5, #token.alts) then parts[#parts + 1] = { "  ", "dim" } end
+  end
+  return parts
+end
+
+local function experts_line(token)
+  local k = token and token.expert_k or 0
+  if not token or type(token.experts) ~= "table" or k == 0 then return nil end
+  local best = {}
+  for i, id in ipairs(token.experts) do
+    local layer = math.floor((i - 1) / k)
+    local weight = (token.expert_w and token.expert_w[i]) or 0
+    if not best[layer] or weight > best[layer].w then best[layer] = { id = id, w = weight } end
+  end
+  local list = {}
+  for layer, e in pairs(best) do list[#list + 1] = { layer = layer, id = e.id, w = e.w } end
+  table.sort(list, function(a, b) return a.w > b.w end)
+  local parts = { { "experts ", "dim" } }
+  for i = 1, math.min(4, #list) do
+    parts[#parts + 1] = { string.format("L%d:e%d %.2f", list[i].layer, list[i].id, list[i].w / 255), "status_dim" }
+    if i < math.min(4, #list) then parts[#parts + 1] = { "  ", "dim" } end
+  end
+  return parts
+end
+
+local function lens_line(token)
+  local lens = token and token.lens
+  if type(lens) ~= "table" or #lens == 0 then return nil end
+  local deep = lens[#lens]
+  return { { "lens ", "dim" }, { string.format("L%s %s", tostring(deep[1]), tostring(deep[3])), "status_dim" } }
+end
+
+local function header_line()
+  local n = #live.tokens
+  local last = live.tokens[n]
+  local seconds = math.max(1, os.time() - (live.started or os.time()))
+  local parts = { { live.model or "metalscope", "bold" } }
+  parts[#parts + 1] = { string.format("  %d tok · %.1f tok/s", n, n / seconds), "status_dim" }
+  if last and type(last.p) == "number" then
+    parts[#parts + 1] = { string.format(" · p %.2f", last.p), { fg = probability_color(last.p) } }
+  end
+  if live.prefill then parts[#parts + 1] = { string.format(" · prompt %d", live.prefill), "dim" } end
+  if live.done then parts[#parts + 1] = { " · done", "dim" } end
+  return parts
+end
+
+local function update_segment()
+  if not live.enabled then return end
+  local n = #live.tokens
+  local last = live.tokens[n]
+  local text = n > 0 and string.format("scope %d tok · p %.2f", n, last.p or 0) or "scope waiting"
+  pcall(maki.ui.status_segment, { id = "scope-live", text = text })
+end
+
+local function render()
+  if not live.enabled then return end
+  update_segment()
+  if not panel.buf or not panel.win or not panel.win:is_open() then return end
+  local size = maki.ui.terminal_size() or {}
+  local cols = math.max(20, (size.cols or 80) - 2)
+  local lines = { header_line() }
+  local body = text_lines(cols)
+  if #body == 0 then
+    lines[#lines + 1] = { { live.enabled and "waiting for a traced reply (/scope on enables tracing)" or "", "dim" } }
+  end
+  for _, line in ipairs(body) do lines[#lines + 1] = line end
+  local last = live.tokens[#live.tokens]
+  local alts = alternatives_line(last, cols)
+  if alts then lines[#lines + 1] = alts end
+  local experts = experts_line(last)
+  if experts then lines[#lines + 1] = experts end
+  local lens = lens_line(last)
+  if lens then lines[#lines + 1] = lens end
+  panel.buf:set_lines(lines)
+end
+
+local function ensure_loop()
+  if live.looping then return end
+  live.looping = true
+  maki.async.spawn(function()
+    while live.enabled do
+      if live.dirty then
+        live.dirty = false
+        render()
+      end
+      maki.async.sleep(100)
+    end
+    live.looping = false
+  end)
+end
+
+local function open_panel()
+  if panel.win and panel.win:is_open() then
+    panel.win:show()
+    return
+  end
+  panel.buf = panel.buf or maki.ui.buf()
+  panel.win = maki.ui.open_win(panel.buf, {
+    split = "below", height = PANEL_ROWS, focus = false, title = "metalscope",
+    footer = { { "<C-\\>", "close" } },
+  })
+end
+
+local function close_panel()
+  if panel.win then
+    pcall(function() panel.win:close() end)
+    panel.win = nil
+  end
+  pcall(maki.ui.status_segment, { id = "scope-live", remove = true })
+end
+
+local function on_event(ev)
+  if ev.type == "start" then
+    live.tokens = {}
+    live.model = ev.model
+    live.done = false
+    live.started = os.time()
+    live.prefill = nil
+    live.dirty = true
+  elseif ev.type == "prefill" then
+    live.prefill = ev.read
+    live.dirty = true
+  elseif ev.type == "token" then
+    if #live.tokens < 8000 then live.tokens[#live.tokens + 1] = ev end
+    live.done = false
+    live.dirty = true
+  elseif ev.type == "end" then
+    live.done = true
+    live.dirty = true
+  elseif ev.type == "capped" then
+    live.done = true
+    live.dirty = true
+  end
+end
+
+local function stop_live()
+  if live.job then
+    pcall(maki.fn.jobstop, live.job)
+    live.job = nil
+  end
+end
+
+local function start_live()
+  if live.job or not live.enabled then return end
+  if not maki.fn.executable("curl") then
+    flash("metalscope: curl is not on PATH")
+    live.enabled = false
+    return
+  end
+  local cmd = { "curl", "-sN" }
+  local key = omlx_key()
+  if key ~= "" then
+    cmd[#cmd + 1] = "-H"
+    cmd[#cmd + 1] = "Authorization: Bearer " .. key
+  end
+  cmd[#cmd + 1] = base_url .. "/scope/api/live?client=" .. CLIENT .. "&experts=1"
+  local id, err = maki.fn.jobstart(cmd, {
+    on_stdout = function(_, line)
+      if type(line) ~= "string" then return end
+      local payload = line:match("^data:%s*(.+)$")
+      if not payload then return end
+      local ev = decode(payload)
+      if ev then on_event(ev) end
+    end,
+    on_exit = function()
+      live.job = nil
+      if live.enabled then
+        maki.async.spawn(function()
+          maki.async.sleep(2000)
+          if live.enabled then start_live() end
+        end)
+      end
+    end,
+  })
+  if not id then
+    flash("metalscope live: " .. tostring(err))
+  else
+    live.job = id
+  end
+end
+
+local function toggle_view()
+  live.enabled = not live.enabled
+  if live.enabled then
+    open_panel()
+    start_live()
+    ensure_loop()
+    live.dirty = true
+  else
+    stop_live()
+    close_panel()
+  end
+end
+
+pcall(maki.keymap.set, { "n", "i" }, "<C-\\>", function() toggle_view() end)
+
 maki.api.register_command({
   name = "/scope",
-  description = "metalscope: start, stop or check the oMLX model it serves",
+  description = "metalscope: live view, start, stop, check, or trace",
   nargs = "*",
   handler = function(opts)
     local words = opts.fargs
     local action = words[1]
-    if action == "stop" then
+    if action == "view" or action == "dock" then
+      toggle_view()
+    elseif action == "on" or action == "off" then
+      run({ action }, function(_, code)
+        flash(code == 0 and ("metalscope: tracing " .. action) or ("metalscope: could not turn tracing " .. action))
+      end)
+    elseif action == "stop" then
       run({ "omlx", "stop" }, function(_, code)
         flash(code == 0 and "metalscope: oMLX stopped" or "metalscope: could not stop oMLX")
       end)
