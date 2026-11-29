@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 (2026-11-29)
+
+- ds4 moves from 5379c1c to b3f5018 (246 commits: faster V4.1 and Qwen3.8 decode and prefill, a session memory leak
+  on `/ctx` fixed). Run `metalscope ds4 install` again: it rebuilds ds4 at the new commit with the patch.
+- `metalscope jlens pull DIR|OWNER/REPO[@REV] SERVED` places a shared Jacobian lens for the served model, so it need
+  not be fitted overnight. A shared lens is a lens folder's `lens.safetensors` and `lens.json` (upload with
+  `hf upload`); only its shape is checked, and a lens of yours by that name is never overwritten.
+
 ## 0.1.1 (2026-11-26)
 
 - oMLX 0.8.4 is supported beside 0.8.0, 0.8.2 and 0.8.3. Inkling 2 Mini is traced on its new fused kernels as on

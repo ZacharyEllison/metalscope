@@ -107,13 +107,13 @@ expert offload on (`moe_expert_offload_resident_fraction` 0.75 here); without it
 Flash Next and DeepSeek V4.1 Flash from GGUF files, V4.1 with SSD streaming on
 a 128 GB Mac. metalscope works with it the way it works with oMLX: traces, the
 live stream, Pi's dock and steering. ds4 records the trace itself (its metalscope patch,
-`src/metalscope/ds4/metalscope.patch` here, on top of ds4 5379c1c): the readings are taken inside each forward's
+`src/metalscope/ds4/metalscope.patch` here, on top of ds4 b3f5018): the readings are taken inside each forward's
 own GPU work, and the steer is applied there too. `metalscope ds4 serve` starts ds4-server behind a proxy that turns
 those readings into traces:
 
 ```bash
 uv tool install --reinstall "metalscope[ds4]"   # once: the extra
-metalscope ds4 install                       # once: ds4 at 5379c1c with the patch, built
+metalscope ds4 install                       # once: ds4 at b3f5018 with the patch, built
 ~/.local/share/metalscope/ds4/download_model.sh qwen38-q4k        # a model (ds4's own script; ds41f-q2 for V4.1)
 metalscope model link Qwen3.8-Flash-Next-ds4-q4k Qwen3.8-Flash-Next-oQ4e-mtp   # once: the checkpoint oMLX's copy is, its data and J-lens
 metalscope ds4 ~/.local/share/metalscope/ds4/gguf/Qwen3.8-Flash-Next-Q4.gguf --name Qwen3.8-Flash-Next-ds4-q4k
@@ -220,7 +220,7 @@ prints both pins and whether what is installed matches:
 | | pinned in | on another version |
 |---|---|---|
 | oMLX | `TESTED_OMLX` in `omlx/install.py` (0.8.0, 0.8.2, 0.8.3, 0.8.4) | oMLX runs untraced and loads nothing of metalscope but the hook; `omlx install`, `omlx status` and doctor say so: install a tested oMLX, or update metalscope once it supports yours |
-| ds4 | `DS4_COMMIT` in `ds4/build.py` (5379c1c) and `ds4/metalscope.patch` | `ds4 install` builds the pin; doctor fails when the build is not the pin and patch |
+| ds4 | `DS4_COMMIT` in `ds4/build.py` (b3f5018) and `ds4/metalscope.patch` | `ds4 install` builds the pin; doctor fails when the build is not the pin and patch |
 
 Moving to a newer version:
 

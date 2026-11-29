@@ -26,7 +26,7 @@ narrow column beside the chat.
   - [oMLX](https://github.com/jundot/omlx) 0.8.0, 0.8.2, 0.8.3 or 0.8.4 (the versions metalscope is tested with: on
     another, oMLX runs untraced; Inkling 2 needs 0.8.3 or newer). Open oMLX.app once and set an **API key** on its admin page, http://127.0.0.1:8008/admin.
     It serves MLX models, Qwen3.6 among them.
-  - [ds4](https://github.com/antirez/ds4) at commit 5379c1c, for Qwen3.8 Flash Next and DeepSeek V4.1 Flash from
+  - [ds4](https://github.com/antirez/ds4) at commit b3f5018, for Qwen3.8 Flash Next and DeepSeek V4.1 Flash from
     GGUF files. `metalscope ds4 install` fetches that commit and builds it with metalscope's patch (it needs Xcode's
     command line tools: `xcode-select --install`).
     Disk for its models: Qwen3.8 Flash Next Q4 is 165 GiB (about 177 GB), DeepSeek V4.1 Flash Q2 341 GiB (Q4 483 GiB).
@@ -44,8 +44,8 @@ What each one shows, and roughly how. Which model each runs on: [What works on e
 - **Logit lens.** The word the model would say if it stopped at each layer: that layer's state put through the
   model's own final norm and output head. Needs no setup.
 - **Jacobian lens.** The same question answered with a matrix fitted per layer, which reads the middle layers better
-  and shows words the model holds but never says. One per model, fitted overnight (`/jlens learn`) or converted from
-  a published one.
+  and shows words the model holds but never says. One per model, fitted overnight (`/jlens learn`), pulled
+  (`metalscope jlens pull`) or converted from a published one.
 - **Experts.** On a mixture-of-experts model, which experts each token went to at each layer, recorded from the
   router as it chooses.
 - **Residual stream.** How much each layer changed the model's running state at each token, with the spikes marked:

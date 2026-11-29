@@ -41,6 +41,7 @@ metalscope jlens status [NAME]
 metalscope jlens learn NAME [PATH] --until HH:MM | --windows N [--fresh] [--model PATH] [--loader auto|mlx_lm|omlx] [--need-gb GB]
            [--job ID] [--origin cli|pi]
 metalscope jlens use NAME LENS
+metalscope jlens pull DIR|OWNER/REPO[@REV] SERVED   # a shared lens (lens.safetensors, lens.json) placed for SERVED
 metalscope jlens on | off NAME
 metalscope concept list [NAME]
 metalscope concept show CONCEPT NAME

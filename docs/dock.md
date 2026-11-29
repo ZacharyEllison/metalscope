@@ -4,7 +4,7 @@ The live stream any client can read, the Jacobian lens, Pi, and the traces they 
 [Steering and concepts](steering.md#pis-commands-steer-concept) and the [Command reference](commands.md).
 
 **Lenses.** Each traced reply records the logit lens: the word the model would say if it stopped at each layer. A
-Jacobian lens (one per model, fitted overnight or converted from a published one) reads the middle layers better and
+Jacobian lens (one per model, fitted overnight, pulled or converted from a published one) reads the middle layers better and
 shows words the model holds but never says.
 
 **Pi.** Pi's extension adds a dock with each token's confidence, alternatives, lens and experts, live, and the commands `/scope`, `/steer`, `/concept` and
@@ -43,6 +43,10 @@ then `/jlens use <its name>`. A window took about 28 to 35 min on Flash Next and
 deadline ([lens-fit scores](measurements.md#jacobian-lens-fits)). Without a J-lens the dock's LENS reads the
 logit lens alone, and its edit has no word vectors. A lens belongs to the checkpoint: the same model on ds4
 reads it once linked ([Checkpoints](backends.md#checkpoints)).
+
+Or pull one someone shared: `metalscope jlens pull OWNER/REPO[@REV] <served-model>` (or a folder; a repo needs the
+`share` extra). A shared lens is a lens folder's two files, `lens.safetensors` and `lens.json`, at the repo's root,
+named by the repo; only its shape is checked. To share yours: `hf upload OWNER/REPO <lens folder>`.
 
 ## Pi
 

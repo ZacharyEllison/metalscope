@@ -54,12 +54,13 @@ last always: small 4, medium a third of the depth (at most 16, the default), lar
 | Qwen3.8 27B (MTP), oMLX | 56 | 56 | 54 | 51 | 47 |
 | Flash Next, oMLX | 48 | 43 | 31 | 22 | 13 |
 | Inkling 2 Mini (MTP), oMLX | 100 | 92 | 57 | 32 | 24 |
-| Flash Next, ds4 | 69 | 64 | 52 | 40 | 34 |
-| DeepSeek V4.1 Flash, ds4 | 16 | 16 | 15 | 15 | 15 |
+| Flash Next, ds4 | 70 | 65 | 52 | 40 | 34 |
+| DeepSeek V4.1 Flash, ds4 | 20 | 20 | 19 | 18 | 18 |
 
-Measured 2026-11-26 on ds4 5379c1c and oMLX 0.8.3, Flash Next and Inkling 2 Mini on oMLX again on 0.8.4 (Inkling
-from 71 to 100 untraced). Tracing off measured again at the end of each run was within 8%
-of the first, except Flash Next on ds4 (50 after 69: the Mac slowing under load, below). Inkling 2 Mini has a Jacobian
+Measured 2026-11-26 on oMLX 0.8.3, Flash Next and Inkling 2 Mini on oMLX again on 0.8.4 (Inkling from 71 to 100
+untraced); the two ds4 rows 2026-11-29 on ds4 b3f5018 (DeepSeek V4.1 Flash wrote 16 untraced on 5379c1c, Flash Next
+the same). Tracing off measured again at the end of each run was within 8%
+of the first, except Flash Next on ds4 (53 after 70: the Mac slowing under load, below). Inkling 2 Mini has a Jacobian
 lens fitted on it (none ships), which reads each visit's whole state. On the 2B and the 35B small writes slower than
 medium, the same in earlier runs: not explained. These are speeds from rest: under
 sustained load the Mac slows itself, traced or not (Flash Next on ds4, untraced, fell from 69 to 42 tokens a second
@@ -76,7 +77,7 @@ the engram inspection of a reply after about 1,000, 4,000 and 16,000 tokens of c
 | Inkling 2 Mini (MTP), oMLX | 0.4 | |
 | Flash Next, oMLX | 0.7 | 8, 29, then refused (oMLX's memory guard, at 107 GB) |
 | Flash Next, ds4 | 0.8 | 2, 6, 25 |
-| DeepSeek V4.1 Flash, ds4 | 17 (a concept at one token; the model is read from disk) | 40, 77, 108 (a token at a time) |
+| DeepSeek V4.1 Flash, ds4 | 14 (a concept at one token; the model is read from disk) | 41, 44, 120 (a token at a time) |
 
 ## The jobs
 

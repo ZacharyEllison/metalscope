@@ -1,5 +1,5 @@
 """Sharing concepts: ``concept pack`` writes a package of a checkpoint's concepts, ``concept pull`` places one under
-the checkpoint of the model the user serves.
+the checkpoint of the model the user serves; ``jlens pull`` places a shared J-lens the same way (``pull_lens``).
 
 A package works like a LoRA adapter: it declares the base model it was made on (the packer types its Hugging Face
 id, nothing is read from weight files) and the user names the served model to use it with. Only the shape is checked
@@ -24,11 +24,16 @@ goes without. Pull copies the texts, vector and profile into the concept's folde
 ``source``); references stay in the download. A calibration belongs to the
 served copy that ran it, so the user calibrates their own (``concept calibrate``): no default dose comes with a
 package. Uploading is the user's (``hf upload``).
+
+A shared lens needs no pack: it is a lens folder's two files (``LENS_FILES``, jlens) at the root of a repo or folder,
+named by the repo's or folder's name; pull checks its tensors against the served model's shape and places it in the
+checkpoint's lenses/ (``pull_lens``).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -50,6 +55,10 @@ LICENSE_ID = re.compile(r"^[a-z0-9][a-z0-9.\-]*$")  # a Hugging Face licence id:
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # C0 but tab and newline, DEL, C1: what drives a terminal
 TAGS = ("steering-vectors", "activation-steering", "representation-engineering", "apple-silicon", "metalscope")
 ENGINE_TAGS = {"mlx": "mlx", "ds4": "gguf"}         # what the served copies' weights were
+# What a pull downloads (huggingface_hub's * spans folders): a package's files, or a lens's two at the repo's root. A
+# model repo named by mistake downloads no weights, and pull then finds no manifest or lens.
+PACKAGE_FILES = ["manifest.json", *(f"*/{f}" for f in TEXTS), *(f"*/*/*{s}" for s in SUFFIXES)]
+LENS_FILES = ["lens.safetensors", "lens.json"]
 
 
 def install(extra: str = "") -> str:
@@ -73,9 +82,9 @@ def _version() -> str:
 
 
 def _inside(p: Path, roots: tuple[Path, ...]) -> bool:
-    """Not a link, or a link to somewhere inside one of ``roots`` (resolved: the package's folder, and for a Hugging
-    Face cache snapshot its repo's blobs/, where its files are links to); a link elsewhere would copy one of the
-    user's files into the model's folder."""
+    """Not a link, or a link to somewhere inside one of ``roots`` (resolved: the fetched folder, and for a Hugging
+    Face cache snapshot the blobs its files link to, ``_roots``); a link elsewhere would copy one of the user's files
+    into the model's folder."""
     return not p.is_symlink() or any(p.resolve().is_relative_to(r) for r in roots)
 
 
@@ -266,31 +275,42 @@ def _readme(m: dict, concepts: list[str]) -> str:
 
 # ---------------------------------------------------------------- pull
 
-def _download(repo: str, revision: Optional[str]) -> Path:
-    """A repo's snapshot folder at ``revision`` (None: its default branch), downloaded with huggingface_hub."""
+def _download(repo: str, revision: Optional[str], allow: list[str] = PACKAGE_FILES) -> Path:
+    """A repo's snapshot folder at ``revision`` (None: its default branch), downloaded with huggingface_hub: only the
+    files ``allow`` matches (``PACKAGE_FILES``, ``LENS_FILES``)."""
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
         raise ValueError(f"pulling {repo} from Hugging Face needs huggingface_hub: {install('share')} "
                          "(or download it yourself and pull the folder)") from None
-    # Only what a package holds and pull reads (huggingface_hub's * spans folders): a model repo named by mistake
-    # downloads no weights, and pull then finds no manifest.
-    allow = ["manifest.json", *(f"*/{f}" for f in TEXTS), *(f"*/*/*{s}" for s in SUFFIXES)]
     return Path(snapshot_download(repo_id=repo, revision=revision, allow_patterns=allow))
 
 
-def fetch(source: str) -> tuple[Path, dict]:
-    """A package's folder and where it came from: a local folder (``{folder}``), or a Hugging Face repo
-    ``owner/name[@revision]`` downloaded at that revision (``{repo, revision, commit}``: revision as asked, None for
-    the default branch; commit the snapshot's, its folder name in the download cache)."""
+def fetch(source: str, allow: list[str] = PACKAGE_FILES) -> tuple[Path, dict]:
+    """A package's folder (or a lens's: ``allow``, what ``_download`` fetches) and where it came from: a local folder
+    (``{folder}``), or a Hugging Face repo ``owner/name[@revision]`` downloaded at that revision (``{repo, revision,
+    commit}``: revision as asked, None for the default branch; commit the snapshot's, its folder name in the download
+    cache)."""
     d = Path(source).expanduser()
     if d.is_dir():
         return d.resolve(), dict(folder=str(d.resolve()))
     repo, at, revision = source.partition("@")
     if not HF_REPO.fullmatch(repo) or (at and (not REVISION.fullmatch(revision) or ".." in revision)):
         raise ValueError(f"{source} is neither a folder nor a Hugging Face repo (owner/name, or owner/name@revision)")
-    d = _download(repo, revision or None)
+    d = _download(repo, revision or None, allow)
     return d, dict(repo=repo, revision=revision or None, commit=d.name)
+
+
+def _roots(d: Path) -> tuple[Path, ...]:
+    """Where links in the fetched folder ``d`` may lead (``_inside``): into ``d``, and for a Hugging Face cache snapshot
+    (pulled from the hub, or given as a folder) into its repo's ../../blobs (blobs/ itself no link elsewhere) and the
+    cache's own blobs/ beside the repos (huggingface_hub 1.x keeps large files there, the repo's blob a link to it),
+    nothing else of the repo's cache folder."""
+    repo = d.resolve().parent.parent
+    blobs, shared = repo / "blobs", repo.parent / "blobs"
+    if d.parent.name != "snapshots" or not blobs.is_dir() or blobs.resolve() != blobs:
+        return (d.resolve(),)
+    return (d.resolve(), blobs, *([shared] if shared.is_dir() and shared.resolve() == shared else []))
 
 
 def read_manifest(d: Path) -> dict:
@@ -393,31 +413,50 @@ def tensors(p: Path) -> dict[str, tuple[str, list, int]]:
     return out
 
 
-def check_vector(p: Path, shape: dict, where: str) -> None:
-    """The vector file's real tensors against the package's shape (models.SHAPE_KEYS): safetensors (the one format
-    read), keys ``v.<layer>`` with a layer the model has, each [hc x d_model] wide in a float type load_vector reads.
-    ValueError (models.ShapeMismatch for the shape) naming what is wrong."""
+def _check_layers(p: Path, where: str, key: str, what: str, shape: dict, whose: str, fits, need: str) -> dict:
+    """A per-layer file's real tensors against a shape (models.SHAPE_KEYS, ``whose`` it is): safetensors (the one
+    format read), keys ``<key>.<layer>`` with a layer the model has, each ``fits`` (its dims; ``need`` says what fits)
+    in a float type that fills its bytes. ``tensors``'s table; ValueError (models.ShapeMismatch for the shape) naming
+    what is wrong, ``what`` the file's kind (a vector, a lens)."""
     try:
         have = tensors(p)
     except (OSError, ValueError) as exc:
         raise ValueError(f"{where} is not a safetensors file ({exc}): metalscope reads safetensors only") from None
-    width = int(shape["hc"]) * int(shape["d_model"])
     if not have:
         raise ValueError(f"{where} holds no tensors")
     for k, (dtype, dims, nbytes) in sorted(have.items()):
-        m = re.fullmatch(r"v\.(\d+)", k)
+        m = re.fullmatch(rf"{key}\.(0|[1-9][0-9]*)", k)      # ASCII, no leading zero: one key a layer
         if not m:
-            raise ValueError(f"{where} holds a tensor {k!r}: a vector holds one per layer, v.<layer>")
+            raise ValueError(f"{where} holds a tensor {k!r}: {what} holds one per layer, {key}.<layer>")
         if int(m[1]) >= int(shape["n_layers"]):
-            raise models.ShapeMismatch(f"{where} has a vector for layer {m[1]}; the manifest's shape "
+            raise models.ShapeMismatch(f"{where} has {what} for layer {m[1]}; {whose} "
                                        f"({models.shape_text(shape)}) has {shape['n_layers']} layers")
-        if dims != [width]:
-            raise models.ShapeMismatch(f"{where}'s {k} is {' x '.join(map(str, dims)) or 'a scalar'}; the manifest's "
-                                       f"shape ({models.shape_text(shape)}) needs {width}")
+        if not fits(dims):
+            raise models.ShapeMismatch(f"{where}'s {k} is {' x '.join(map(str, dims)) or 'a scalar'}; {whose} "
+                                       f"({models.shape_text(shape)}) needs {need}")
         if dtype not in DTYPES:
-            raise ValueError(f"{where}'s {k} is {dtype}; a vector is {', '.join(DTYPES)}")
-        if nbytes != width * DTYPES[dtype]:
-            raise ValueError(f"{where}'s {k} holds {nbytes} bytes, not the {width * DTYPES[dtype]} its shape needs")
+            raise ValueError(f"{where}'s {k} is {dtype}; {what} is {', '.join(DTYPES)}")
+        if nbytes != math.prod(dims) * DTYPES[dtype]:
+            raise ValueError(f"{where}'s {k} holds {nbytes} bytes, not the {math.prod(dims) * DTYPES[dtype]} its shape needs")
+    return have
+
+
+def check_vector(p: Path, shape: dict, where: str) -> None:
+    """The vector file's real tensors against the package's shape (``_check_layers``): keys ``v.<layer>``, each
+    [hc x d_model] wide in a float type load_vector reads."""
+    width = int(shape["hc"]) * int(shape["d_model"])
+    _check_layers(p, where, "v", "a vector", shape, "the manifest's shape", lambda dims: dims == [width], str(width))
+
+
+def check_lens(p: Path, shape: dict, where: str, whose: str) -> list[int]:
+    """The lens file's real tensors against the served model's shape (``_check_layers``): keys ``J.<layer>``, each
+    [d_model, k x d_model] (k 1 for one stream, hc for hyper-connection streams, Inkling 2's at a visit: jlens). Its
+    layers."""
+    d = int(shape["d_model"])
+    have = _check_layers(p, where, "J", "a lens", shape, whose,
+                         lambda dims: len(dims) == 2 and dims[0] == d and dims[1] > 0 and dims[1] % d == 0,
+                         f"{d} x a multiple of {d}")
+    return sorted(int(k[2:]) for k in have)
 
 
 def _from(package: Optional[str]) -> Optional[str]:
@@ -425,14 +464,21 @@ def _from(package: Optional[str]) -> Optional[str]:
     return package.rsplit("@", 1)[0] if isinstance(package, str) and "@" in package else None
 
 
-def check_shape(served: str, manifest: dict) -> dict:
-    """``served``'s checkpoint record, when its shape is the package's: ValueError when it is not recorded yet,
-    models.ShapeMismatch when it differs (the one refusal a package can't get past: its vectors can't steer)."""
+def _recorded(served: str) -> dict:
+    """``served``'s checkpoint record; ValueError when its shape is not recorded yet (what a pull checks against)."""
     name = config.short_name(served)
     rec = models.record(name)
     if not rec["shape"]:
         raise ValueError(f"{name}'s shape is not recorded yet: serve it once first (metalscope records it when an "
                          f"engine opens the model), then pull again")
+    return rec
+
+
+def check_shape(served: str, manifest: dict) -> dict:
+    """``served``'s checkpoint record, when its shape is the package's: ValueError when it is not recorded yet,
+    models.ShapeMismatch when it differs (the one refusal a package can't get past: its vectors can't steer)."""
+    name = config.short_name(served)
+    rec = _recorded(name)
     want = manifest["shape"]
     if any(int(rec["shape"][k]) != int(want[k]) for k in models.SHAPE_KEYS):
         raise models.ShapeMismatch(f"{name} is {models.shape_text(rec['shape'])}, the package is for "
@@ -463,11 +509,7 @@ def pull(source: str, served: str) -> dict:
     [(served, calibration)]}, layers: {concept: steer layer}}``."""
     from .concepts import texts_dir
     d, origin = fetch(source)
-    # A Hugging Face cache snapshot (pulled from the hub, or given as a folder) links into ../../blobs: its files may
-    # be there too (blobs/ itself no link elsewhere), nothing else of the repo's cache folder.
-    blobs = d.resolve().parent.parent / "blobs"
-    hub = d.parent.name == "snapshots" and blobs.is_dir() and blobs.resolve() == blobs
-    roots = (d.resolve(), blobs) if hub else (d.resolve(),)
+    roots = _roots(d)
     _check_package(d, roots)
     m = read_manifest(d)
     src = origin.get("repo") or origin["folder"]
@@ -514,6 +556,118 @@ def pull(source: str, served: str) -> dict:
     return out
 
 
+def _finite(v) -> bool:
+    """Whether a JSON value holds no infinite or NaN number (Python's json reads them; the routes' JSON has none)."""
+    if isinstance(v, float):
+        return math.isfinite(v)
+    if isinstance(v, dict):
+        return all(map(_finite, v.values()))
+    return not isinstance(v, list) or all(map(_finite, v))
+
+
+def _check_lens_meta(meta, where: str) -> None:
+    """A shared lens.json as its readers take it (jlens.candidates and status, the lens routes, ``jlens status``, Pi's
+    /jlens): a JSON object, no control character in what they print, its texts text, ``n_prompts`` and heldout's
+    scores numbers, ``heldout`` a table, no number anywhere infinite or NaN; each may be absent. ValueError naming
+    the key."""
+    if not isinstance(meta, dict):
+        raise ValueError(f"{where} is not a JSON object")
+    if _controls(meta):                          # jlens status prints it
+        raise ValueError(f"{where} holds a control character")
+    if not _finite(meta):
+        raise ValueError(f"{where} holds a number that is infinite or not a number")
+    number = lambda x: x is None or (isinstance(x, (int, float)) and not isinstance(x, bool))
+    h = meta.get("heldout")
+    bad = [*((k, "text") for k in ("source", "hf_model", "learned_for", "fitted") if not isinstance(meta.get(k), (str, type(None)))),
+           *([("n_prompts", "a number")] if not number(meta.get("n_prompts")) else []),
+           *([("heldout", "a table")] if not isinstance(h, (dict, type(None))) else []),
+           *((f"heldout.{k}", "a number") for k in ("hit10", "logit_hit10") if isinstance(h, dict) and not number(h.get(k)))]
+    if bad:
+        raise ValueError(f"{where}'s {bad[0][0]} is not {bad[0][1]}")
+
+
+def pull_lens(source: str, served: str) -> dict:
+    """``jlens pull SOURCE SERVED``: a shared lens placed in ``served``'s checkpoint's lenses/<name>/ (jlens), whole or
+    not at all (``_swap``). ``SOURCE`` is a folder or ``owner/name[@revision]`` holding a lens folder's two files
+    (``LENS_FILES``; anything beside them is not read), named by the repo's or folder's name (``_lens_name``: a cache
+    snapshot's folder by its repo's; a repo's name checked before it is downloaded). As ``pull``, everything is checked
+    before anything is written: the file's real tensors against the served model's shape (``check_lens``), lens.json as
+    its readers take it (``_check_lens_meta``), a file of that name where the lens's folder goes (kept, refused). Its
+    lens.json is the packer's with ``checkpoint`` the user's (the packer's kept in ``fitted_on``), ``d_model`` and
+    ``layers`` the file's, ``package`` and ``origin`` (fetch's; ``source`` is the lens's own description, kept), without
+    what names the packer's own: ``fit`` (their fit job's, lens_fit_gpu.lens_target) and heldout's ``compared`` (a lens
+    of theirs). A lens of that name there already: this commit's is left as it is, an earlier placement from the same
+    repo or folder replaced (a folder's always: it has no commit), anything else (the user's own, another package's)
+    refused. Which lens the model reads is not changed: when it read its checkpoint's only lens, by no choice, that lens
+    is now its recorded choice. ``{checkpoint, lens, path, package, source, outcome: placed|replaced|unchanged, reads,
+    was}``, ``reads`` whether it is the lens the model reads now (jlens.find_for), ``was`` the one it read before
+    (None: the logit lens)."""
+    from . import jlens
+    repo = source.partition("@")[0]
+    if not Path(source).expanduser().is_dir() and HF_REPO.fullmatch(repo):
+        _lens_name(repo)
+    d, origin = fetch(source, LENS_FILES)
+    src = origin.get("repo") or origin["folder"]
+    name = _lens_name(src)
+    roots = _roots(d)
+    for f in LENS_FILES:
+        if not (d / f).is_file():
+            raise ValueError(f"{src} holds no {f}: a shared lens is a lens folder's {' and '.join(LENS_FILES)}")
+        if not _inside(d / f, roots):
+            raise ValueError(f"{src}'s {f} links outside it: copy the file in instead")
+    meta = config.read_json(d / "lens.json")
+    _check_lens_meta(meta, f"{src}'s lens.json")
+    rec = _recorded(served)
+    ckpt = rec["name"]
+    layers = check_lens(d / "lens.safetensors", rec["shape"], f"{name}/lens.safetensors", f"{ckpt}'s shape")
+    package = f"{src}@{origin.get('commit') or ''}"
+    dest = jlens.lenses_dir(ckpt) / name
+    was = jlens.find_for(served)
+    with models._locked(ckpt):
+        if os.path.lexists(dest) and not dest.is_dir():
+            raise ValueError(f"{ckpt} has a file named {name} where the lens goes ({dest}): it is kept; pull the lens "
+                             "from a folder of another name, or remove the file")
+        _unpart(dest)                            # a pull killed part way leaves the lens as it was
+        mine = jlens.lens_meta(dest) if any((dest / f).exists() for f in LENS_FILES) else None
+        if mine is not None and mine.get("package") != package and _from(mine.get("package")) != src:
+            raise ValueError(f"{ckpt} has a lens named {name} already ("
+                             f"{'from ' + str(mine['package']) if mine.get('package') else 'yours'}): it is kept; pull the "
+                             "lens from a folder of another name")
+        outcome = ("placed" if mine is None else "unchanged" if mine.get("package") == package and origin.get("commit")
+                   else "replaced")
+        if outcome != "unchanged":
+            held = {k: v for k, v in meta["heldout"].items() if k != "compared"} if meta.get("heldout") else None
+            ours = {k: v for k, v in meta.items() if k != "fit"}
+
+            def fill(part: Path) -> None:
+                shutil.copyfile(d / "lens.safetensors", part / "lens.safetensors")
+                config.atomic_write(part / "lens.json", json.dumps(dict(
+                    ours, checkpoint=ckpt, fitted_on=meta.get("checkpoint"), d_model=rec["shape"]["d_model"],
+                    layers=layers, package=package, origin=origin, **({"heldout": held} if held is not None else {})),
+                    indent=1))
+            _swap(dest, fill)
+    # Its only lens by no choice is no longer the only one: chosen now, so it keeps reading it. After the lock above:
+    # the record's (models.update) is the same file's, and an flock taken twice by one process waits for itself.
+    if was is not None and was != dest and not models.record(ckpt).get("lens"):
+        models.update(ckpt, lens=was.name, jlens=was.name)
+    return dict(checkpoint=ckpt, lens=name, path=str(dest), package=package, source=origin, outcome=outcome,
+                reads=jlens.find_for(served) == dest, was=was.name if was is not None else None)
+
+
+def _lens_name(src: str) -> str:
+    """The lens a pull from ``src`` (a repo ``owner/name`` or a folder) places: the repo's or folder's name, a Hugging
+    Face cache snapshot's (models--owner--name/snapshots/<commit>) its repo's, as a pull of the repo names it. A name
+    that cannot name a lens (models.NAME_RE; jlens.LOGIT and jlens.JLENS taken) refused."""
+    from . import jlens
+    p = Path(src)
+    hub = p.parent.name == "snapshots" and p.parent.parent.name.startswith("models--")
+    name = p.parent.parent.name.removeprefix("models--").split("--", 1)[-1] if hub else p.name
+    if not models.NAME_RE.fullmatch(name) or name in (jlens.LOGIT, jlens.JLENS):
+        raise ValueError(f"{name!r} cannot name a lens (letters, digits, _ . -, at most 128; not {jlens.LOGIT} or "
+                         f"{jlens.JLENS}): pull it from a folder of another name")
+    return name
+
+
 def _references(ref: Path) -> list[tuple[str, dict]]:
     out = []
     for p in sorted(ref.glob("*/calibration.json")) if ref.is_dir() else []:
@@ -525,19 +679,12 @@ def _references(ref: Path) -> list[tuple[str, dict]]:
 
 def _place(name: str, pkg: Path, theirs: str, roots: tuple[Path, ...], ckpt: str, package: str, origin: dict) -> None:
     """The package's concept ``pkg`` (``_inside`` ``roots``) into ``name``'s folder for ``ckpt``: its texts, and the
-    vector, profile and other files of ``pkg/theirs``, ``origin`` (fetch's) as their ``source``. The files there before
-    that metalscope places (``_files``: an earlier placement of this package, or stray files in a folder that held
-    nothing of the user's: no texts, vector or profile) are replaced; everything else (the served copies' folders, the
-    user's calibrations, any other file) is carried across. Written into a dot folder beside it (store.PART), the old
-    folder renamed aside and this one into place: a placement cut short leaves the folder as it was, or none with
-    what the user had in the dot folder, which the next pull gives back (``_unpart``). Run under the checkpoint's
-    lock (pull)."""
+    vector, profile and other files of ``pkg/theirs``, ``origin`` (fetch's) as their ``source`` (``_swap``). Run under
+    the checkpoint's lock (pull)."""
     from .concepts import write_profile
-    src, dest = pkg / theirs, models.concept_dir(ckpt, name)
-    part, old = _aside(dest)
-    _unpart(dest)
-    part.mkdir(parents=True)
-    try:
+    src = pkg / theirs
+
+    def fill(part: Path) -> None:
         for f in [*(f for f in _files(pkg, roots) if f.name in TEXTS),
                   *(f for f in _files(src, roots) if f.name != "profile.json" and f.name not in TEXTS)]:
             shutil.copyfile(f, part / f.name)
@@ -546,6 +693,21 @@ def _place(name: str, pkg: Path, theirs: str, roots: tuple[Path, ...], ckpt: str
         prof = json.loads((src / "profile.json").read_text())
         on = dict(prof.get("measured_on") or {}, checkpoint=prof.get("model"))
         write_profile(dict(prof, concept=name, model=ckpt, measured_on=on, package=package, source=origin), part)
+    _swap(models.concept_dir(ckpt, name), fill)
+
+
+def _swap(dest: Path, fill) -> None:
+    """The folder ``dest`` as ``fill`` writes it (into the dot folder it is given). The files there before that
+    metalscope places (``_files``: an earlier placement, or stray files in a folder that held nothing of the user's)
+    are replaced; everything else (a concept's served copies' folders, the user's calibrations, dotfiles) is carried
+    across. Written into a dot folder beside it (store.PART), the old folder renamed aside and this one into place: a
+    placement cut short leaves the folder as it was, or none with what the user had in the dot folder, which the next
+    pull gives back (``_unpart``). Run under the checkpoint's lock."""
+    part, old = _aside(dest)
+    _unpart(dest)
+    part.mkdir(parents=True)
+    try:
+        fill(part)
         placed = set(_files(dest))
         for p in [p for p in dest.iterdir() if p not in placed] if dest.is_dir() else []:
             os.rename(p, part / p.name)
@@ -559,14 +721,14 @@ def _place(name: str, pkg: Path, theirs: str, roots: tuple[Path, ...], ckpt: str
 
 
 def _aside(dest: Path) -> tuple[Path, Path]:
-    """``_place``'s dot folders beside ``dest``: the one it builds, the one the old folder is renamed to."""
+    """``_swap``'s dot folders beside ``dest``: the one it builds, the one the old folder is renamed to."""
     return dest.parent / f".{dest.name}{store.PART}", dest.parent / f".{dest.name}.old"
 
 
 def _unpart(dest: Path) -> None:
-    """``_place``'s dot folders beside ``dest`` removed: the old folder renamed back when the new one is not in place
-    (it is the concept until then), and what was carried across of the user's (anything ``_files`` does not name)
-    given back to ``dest`` first."""
+    """``_swap``'s dot folders beside ``dest`` removed: the old folder renamed back when the new one is not in place
+    (it is the concept or lens until then), and what was carried across of the user's (anything ``_files`` does not
+    name) given back to ``dest`` first."""
     part, old = _aside(dest)
     if old.is_dir() and not os.path.lexists(dest):
         os.rename(old, dest)

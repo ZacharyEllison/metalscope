@@ -451,13 +451,14 @@ def test_a_good_vector_file_passes_the_check(package):
     assert sorted(t) == ["v.0", "v.1", "v.2"] and t["v.1"] == ("F32", [64], 256)
 
 
-def hf_download(package, tmp_path, calls, commit="0123abcd"):
+def hf_download(package, tmp_path, calls, commit="0123abcd", shared=False):
     """A fake huggingface_hub download, laid out as its cache is: the snapshot folder named by its commit holds only
-    links, each into the repo's ``blobs/``."""
+    links, each into the repo's ``blobs/``. ``shared``: as huggingface_hub 1.x keeps a large file, the repo's blob a
+    link into the cache's own ``blobs/`` beside the repos."""
     import os
     import shutil
 
-    def download(repo, revision):
+    def download(repo, revision, allow=share.PACKAGE_FILES):
         calls.append((repo, revision))
         root = tmp_path / "hub" / f"models--{repo.replace('/', '--')}"
         d = root / "snapshots" / commit
@@ -465,6 +466,11 @@ def hf_download(package, tmp_path, calls, commit="0123abcd"):
             (root / "blobs").mkdir(parents=True)
             for i, f in enumerate(sorted(p for p in package.rglob("*") if p.is_file())):
                 blob, link = root / "blobs" / f"b{i}", d / f.relative_to(package)
+                if shared:
+                    store = tmp_path / "hub" / "blobs" / "ab" / f"{commit}-{i}"
+                    store.parent.mkdir(parents=True, exist_ok=True)
+                    blob.symlink_to(os.path.relpath(store, blob.parent))
+                    blob = store
                 shutil.copyfile(f, blob)
                 link.parent.mkdir(parents=True, exist_ok=True)
                 link.symlink_to(os.path.relpath(blob, link.parent))
@@ -745,3 +751,215 @@ def test_a_placement_that_fails_or_is_killed_after_the_old_folder_went_aside_lea
     (package / "manifest.json").write_text(first)                       # the version the old folder holds
     assert share.pull(str(package), "Flash-mine")["unchanged"] == ["wry"]       # fluffy went in before the failure
     assert files() == before and sorted(p.name for p in d.parent.iterdir()) == ["fluffy", "wry"]
+
+
+# ---------------------------------------------------------------- jlens pull
+
+LENS_SHAPE = models.shape_of(3, 1, 8)
+LENS_TENSORS = {"J.0": ("F16", (8, 8)), "J.1": ("F16", (8, 16))}         # one stream, and a visit of two (Inkling 2)
+
+
+@pytest.fixture
+def lens(tmp_path, monkeypatch):
+    """A shared lens folder (the packer's lens.json, a README beside it) and the user's home, Flash-mine's shape
+    recorded."""
+    d = tmp_path / "shared" / "Tiny-jlens"
+    d.mkdir(parents=True)
+    write_safetensors(d / "lens.safetensors", LENS_TENSORS)
+    (d / "lens.json").write_text(json.dumps(dict(
+        source="metalscope /jlens learn, 9 windows", n_prompts=9, d_model=8, layers=[0, 1], checkpoint="Tiny-packer",
+        learned_for="Tiny-packer-4bit", fit="lens-Tiny-packer-4bit-abc", fitted="2026-11-20",
+        heldout=dict(hit10=0.25, logit_hit10=0.15, band=[1, 2], compared=dict(lens="their-old-lens", hit10=0.2)))))
+    (d / "README.md").write_text("a model card\n")
+    monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path / "mine"))
+    models.check_shape("Flash-mine", LENS_SHAPE)
+    return d
+
+
+def test_a_lens_pull_places_the_lens_which_the_model_reads_as_its_only_one(lens):
+    from metalscope import jlens
+    out = share.pull_lens(str(lens), "Flash-mine")
+    dest = jlens.lenses_dir("Flash-mine") / "Tiny-jlens"
+    assert out == dict(checkpoint="Flash-mine", lens="Tiny-jlens", path=str(dest), package=f"{lens}@",
+                       source=dict(folder=str(lens)), outcome="placed", reads=True, was=None)
+    assert jlens.find_for("Flash-mine") == dest and sorted(p.name for p in dest.iterdir()) == ["lens.json", "lens.safetensors"]
+    assert (dest / "lens.safetensors").read_bytes() == (lens / "lens.safetensors").read_bytes()
+    meta = jlens.lens_meta(dest)
+    assert (meta["checkpoint"], meta["fitted_on"], meta["source"]) == ("Flash-mine", "Tiny-packer", "metalscope /jlens learn, 9 windows")
+    assert (meta["d_model"], meta["layers"], meta["package"], meta["origin"]) == (8, [0, 1], f"{lens}@", dict(folder=str(lens)))
+    # The packer's own fit job and lens are not named: lens_target would take it for a fit's, Pi would print theirs.
+    assert "fit" not in meta and meta["heldout"] == dict(hit10=0.25, logit_hit10=0.15, band=[1, 2])
+    assert jlens.candidates("Flash-mine")[0]["why"] == "in use"
+    # The folder again, its lens changed: a folder has no commit, so its earlier placement is replaced. A pull's dot
+    # folder is no lens, and the next pull clears it.
+    write_safetensors(lens / "lens.safetensors", {"J.2": ("F16", (8, 8))})
+    (dest.parent / ".Tiny-jlens.part").mkdir()
+    (dest.parent / ".Tiny-jlens.part" / "lens.safetensors").write_bytes(b"half")
+    assert jlens.lens_dirs("Flash-mine") == [dest] and jlens.find_for("Flash-mine") == dest
+    assert share.pull_lens(str(lens), "Flash-mine")["outcome"] == "replaced"
+    assert (dest / "lens.safetensors").read_bytes() == (lens / "lens.safetensors").read_bytes()
+    assert jlens.lens_meta(dest)["layers"] == [2] and sorted(p.name for p in dest.parent.iterdir()) == ["Tiny-jlens"]
+
+
+def test_a_lens_pull_keeps_the_model_on_its_own_only_lens(lens, capsys):
+    """A checkpoint reads its only lens by no choice: a second one would leave it two and none read. The one it read
+    is recorded as its choice, and pull says how to switch."""
+    from metalscope import jlens
+    own = jlens.lenses_dir("Flash-mine") / "Flash-mine-learned-20261120"
+    own.mkdir(parents=True)
+    write_safetensors(own / "lens.safetensors", LENS_TENSORS)
+    (own / "lens.json").write_text(json.dumps(dict(checkpoint="Flash-mine", d_model=8, layers=[0, 1])))
+    assert jlens.find_for("Flash-mine") == own and not models.record("Flash-mine").get("lens")
+    cli.main(["jlens", "pull", str(lens), "Flash-mine"])
+    assert jlens.find_for("Flash-mine") == own
+    rec = models.record("Flash-mine")
+    assert (rec["lens"], rec["jlens"]) == (own.name, own.name)
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        f"  Flash-mine reads {own.name}; metalscope jlens use Flash-mine Tiny-jlens switches to it")
+    # A choice already recorded (here the logit lens) is the user's: left as it is.
+    jlens.use(jlens.LOGIT, "Flash-mine")
+    share.pull_lens(str(lens), "Flash-mine")
+    assert models.record("Flash-mine")["lens"] == jlens.LOGIT and jlens.find_for("Flash-mine") is None
+
+
+def test_a_lens_pull_from_a_repo_downloads_the_two_files_and_a_newer_commit_replaces_it(lens, tmp_path, monkeypatch, capsys):
+    from metalscope import jlens
+    calls, asked = [], []
+    for commit in ("c1", "c1", "c2"):                # c2 in the cache's shared blobs, as a real download's large file is
+        fake = hf_download(lens, tmp_path / commit, calls, commit=commit, shared=commit == "c2")
+        monkeypatch.setattr(share, "_download", lambda repo, rev, allow, fake=fake: asked.append(allow) or fake(repo, rev))
+        cli.main(["jlens", "pull", "someone/Tiny-jlens@v1", "Flash-mine"])
+    assert calls == [("someone/Tiny-jlens", "v1")] * 3 and asked == [share.LENS_FILES] * 3
+    out = capsys.readouterr().out.splitlines()
+    dest = jlens.lenses_dir("Flash-mine") / "Tiny-jlens"
+    assert out[0] == "pulled lens Tiny-jlens from someone/Tiny-jlens at revision v1 (commit c1) for Flash-mine (checkpoint Flash-mine)"
+    assert out[1:3] == [f"  {dest}", "  Flash-mine reads it when the server next loads it; metalscope jlens use Flash-mine Tiny-jlens now"]
+    assert out[3].startswith("already there: lens Tiny-jlens from someone/Tiny-jlens at revision v1 (commit c1)")
+    assert out[6].startswith("pulled another version of lens Tiny-jlens from someone/Tiny-jlens at revision v1 (commit c2)")
+    meta = jlens.lens_meta(dest)
+    assert meta["package"] == "someone/Tiny-jlens@c2" and meta["origin"] == dict(repo="someone/Tiny-jlens", revision="v1", commit="c2")
+    assert not (dest / "lens.safetensors").is_symlink() and sorted(p.name for p in dest.iterdir()) == ["lens.json", "lens.safetensors"]
+    # Not what the model reads (the logit lens chosen): pull says how it would.
+    jlens.use(jlens.LOGIT, "Flash-mine")
+    cli.main(["jlens", "pull", "someone/Tiny-jlens@v1", "Flash-mine"])
+    assert capsys.readouterr().out.splitlines()[-1] == ("  Flash-mine reads the logit lens; metalscope jlens use Flash-mine "
+                                                        "Tiny-jlens switches to it")
+    assert jlens.candidates("Flash-mine")[0]["why"] == "pulled"           # not "learned for it": the packer's served copy
+    # Only the two files at the repo's root are downloaded.
+    from huggingface_hub.utils import filter_repo_objects
+    repo = ["README.md", "lens.json", "lens.safetensors", "model.safetensors", "old/lens.safetensors", "old/lens.json"]
+    assert list(filter_repo_objects(repo, allow_patterns=share.LENS_FILES)) == ["lens.json", "lens.safetensors"]
+
+
+@pytest.mark.parametrize("tensors,match", [
+    ({"J.0": ("F16", (8, 12))}, r"Tiny-jlens/lens.safetensors's J.0 is 8 x 12; Flash-mine's shape \(3 layers x 1 x 8\) "
+                                r"needs 8 x a multiple of 8"),
+    ({"J.0": ("F16", (16, 16))}, r"J.0 is 16 x 16; Flash-mine's shape"),
+    ({"J.0": ("F16", (8,))}, r"J.0 is 8; Flash-mine's shape"),
+    ({"J.0": ("F16", (8, 0))}, r"J.0 is 8 x 0; Flash-mine's shape"),
+    ({"J.3": ("F16", (8, 8))}, r"has a lens for layer 3; Flash-mine's shape \(3 layers x 1 x 8\) has 3 layers"),
+    ({"W.0": ("F16", (8, 8))}, r"holds a tensor 'W.0': a lens holds one per layer, J.<layer>"),
+    ({"J.01": ("F16", (8, 8))}, r"holds a tensor 'J.01': a lens holds one per layer"),
+    ({"J.\u0661": ("F16", (8, 8))}, r"holds a tensor 'J.\u0661': a lens holds one per layer"),
+    ({"J.0": ("I8", (8, 8))}, r"J.0 is I8; a lens is F32, F16, BF16"),
+    ({}, r"Tiny-jlens/lens.safetensors holds no tensors"),
+])
+def test_a_lens_pull_checks_the_files_real_tensors_and_writes_nothing(lens, tensors, match):
+    from metalscope import jlens
+    write_safetensors(lens / "lens.safetensors", tensors)
+    with pytest.raises(ValueError, match=match):
+        share.pull_lens(str(lens), "Flash-mine")
+    assert not jlens.lenses_dir("Flash-mine").exists()
+
+
+def test_a_lens_pull_refuses_before_writing_anything(lens, tmp_path):
+    from metalscope import jlens
+
+    def refused(match, source=lens, served="Flash-mine"):
+        with pytest.raises(SystemExit, match=r"^error: .*" + match):
+            cli.main(["jlens", "pull", str(source), served])
+        assert not jlens.lenses_dir(served).exists()
+    refused(r"Other's shape is not recorded yet: serve it once first", served="Other")
+    secret = tmp_path / "secret.json"
+    secret.write_text((lens / "lens.json").read_text())
+    (lens / "lens.json").rename(tmp_path / "lens.json")
+    refused(r"holds no lens.json: a shared lens is a lens folder's lens.safetensors and lens.json")
+    (lens / "lens.json").symlink_to(secret)
+    refused(r"lens.json links outside it")
+    (lens / "lens.json").unlink()
+    (lens / "lens.json").write_text("[1]")
+    refused(r"lens.json is not a JSON object")
+    (lens / "lens.json").write_text(json.dumps(dict(source="fitted\x1b]0;owned\x07")))
+    refused(r"lens.json holds a control character")
+    (lens / "lens.json").write_text("{}")
+    for bad in ("logit", "jlens", "two words", "x" * 200):
+        d = lens.parent / bad
+        shutil.copytree(lens, d)
+        refused(r"cannot name a lens \(letters, digits, _ \. -, at most 128; not logit or jlens\)", source=d)
+    assert share.pull_lens(str(lens), "Flash-mine")["outcome"] == "placed"          # a bare lens.json is enough
+
+
+def test_a_lens_pull_from_a_hub_cache_snapshot_folder_is_named_by_its_repo(lens, tmp_path):
+    """The snapshot folder is named by its commit: the lens is named by the repo, as a pull of it would be, and stays
+    a folder pull."""
+    from metalscope import jlens
+    snap = hf_download(lens, tmp_path, [], commit="0123abcd" * 5)("someone/Tiny--jlens", None)
+    out = share.pull_lens(str(snap), "Flash-mine")
+    assert (out["lens"], out["source"], out["outcome"]) == ("Tiny--jlens", dict(folder=str(snap.resolve())), "placed")
+    assert jlens.find_for("Flash-mine") == jlens.lenses_dir("Flash-mine") / "Tiny--jlens"
+
+
+def test_a_lens_pull_from_a_repo_checks_the_name_before_downloading(lens, monkeypatch):
+    from metalscope import jlens
+    monkeypatch.setattr(share, "_download", lambda *a: pytest.fail("downloaded"))
+    for bad in ("someone/logit", "someone/jlens@v1"):
+        with pytest.raises(ValueError, match=r"^'(logit|jlens)' cannot name a lens \(.*\): pull it from a folder"):
+            share.pull_lens(bad, "Flash-mine")
+    assert not jlens.lenses_dir("Flash-mine").exists()
+
+
+def test_a_lens_pull_refuses_a_file_where_the_lens_goes_and_keeps_it(lens):
+    from metalscope import jlens
+    dest = jlens.lenses_dir("Flash-mine") / "Tiny-jlens"
+    dest.parent.mkdir(parents=True)
+    dest.write_text("mine")
+    with pytest.raises(ValueError) as e:
+        share.pull_lens(str(lens), "Flash-mine")
+    assert str(e.value) == (f"Flash-mine has a file named Tiny-jlens where the lens goes ({dest}): it is kept; pull "
+                            "the lens from a folder of another name, or remove the file")
+    assert dest.read_text() == "mine" and os.listdir(dest.parent) == ["Tiny-jlens"]
+
+
+@pytest.mark.parametrize("theirs,said", [(None, "yours"), ("someone/other@abc", "from someone/other@abc")])
+def test_a_lens_of_that_name_not_from_this_source_is_never_overwritten(lens, theirs, said):
+    from metalscope import jlens
+    dest = jlens.lenses_dir("Flash-mine") / "Tiny-jlens"
+    dest.mkdir(parents=True)
+    (dest / "lens.safetensors").write_bytes(b"my own fit")
+    (dest / "lens.json").write_text(json.dumps(dict(checkpoint="Flash-mine", **({"package": theirs} if theirs else {}))))
+    before = {p.name: p.read_bytes() for p in dest.iterdir()}
+    with pytest.raises(ValueError, match=rf"^Flash-mine has a lens named Tiny-jlens already \({said}\): it is kept"):
+        share.pull_lens(str(lens), "Flash-mine")
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == before and sorted(os.listdir(dest.parent)) == ["Tiny-jlens"]
+
+
+@pytest.mark.parametrize("change,match", [
+    (dict(heldout=[1]), r"lens.json's heldout is not a table"),
+    (dict(heldout=dict(hit10="high")), r"lens.json's heldout.hit10 is not a number"),
+    (dict(heldout=dict(logit_hit10=True)), r"lens.json's heldout.logit_hit10 is not a number"),
+    (dict(source=["a"]), r"lens.json's source is not text"),
+    (dict(hf_model=1), r"lens.json's hf_model is not text"),
+    (dict(fitted=dict(on="today")), r"lens.json's fitted is not text"),
+    (dict(n_prompts="9"), r"lens.json's n_prompts is not a number"),
+    (dict(n_prompts=float("nan")), r"lens.json holds a number that is infinite or not a number"),
+    (dict(extra=[1, {"x": float("inf")}]), r"lens.json holds a number that is infinite or not a number"),
+])
+def test_a_lens_json_its_readers_could_not_show_refuses_and_writes_nothing(lens, change, match):
+    """What jlens status, the lens routes and Pi's /jlens read of lens.json: a value of another kind would break them
+    for that model (an AttributeError, a TypeError, a 500, Pi's /jlens) until the folder was deleted by hand."""
+    from metalscope import jlens
+    p = lens / "lens.json"
+    p.write_text(json.dumps(dict(json.loads(p.read_text()), **change)))
+    with pytest.raises(ValueError, match=match):
+        share.pull_lens(str(lens), "Flash-mine")
+    assert not jlens.lenses_dir("Flash-mine").exists()

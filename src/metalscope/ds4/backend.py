@@ -130,21 +130,22 @@ class Ds4Tracer:
         return mx.array(gguf_rows(self.gguf, "output.weight", ids)), None
 
     def _load_lens(self) -> Optional[jlens.LensSetup]:
-        """The J-lens the model's name claims (jlens.find_for), when it is as wide as the model. Qwen3.8 only: ds4 reads
-        no J-lens on V4.1."""
+        """The J-lens the model's name claims (jlens.find_for), when every layer is as wide as the model (write_jlens
+        refuses any other), with its file's mtime as read (``jlens_file``). Qwen3.8 only: ds4 reads no J-lens on V4.1."""
         if self.family != "qwen4" or self.gguf is None:
             return None
         path = jlens.find_for(self.name)
         if path is None:
             return None
         try:
+            stamp = (path / "lens.safetensors").stat().st_mtime      # before the read: a lens replaced meanwhile is newer
             lens = jlens.load(path)
-            shape = tuple(next(iter(lens.jacobians.values())).shape)
-            if shape != (self.n_embd, self.width):
+            shape = next((tuple(J.shape) for J in lens.jacobians.values() if tuple(J.shape) != (self.n_embd, self.width)), None)
+            if shape is not None:
                 log.warning("metalscope: %s's J-lens %s is %s, not (%d, %d): not read", self.name, path.name, shape,
                             self.n_embd, self.width)
                 return None
-            setup = jlens.LensSetup(lens, name=path.name)
+            setup = jlens.LensSetup(lens, name=path.name, stamp=stamp)
         except Exception:
             log.exception("metalscope: could not load a Jacobian lens for %s", self.name)
             return None
@@ -185,9 +186,9 @@ class Ds4Tracer:
             setup, layers = self.lens, self.read_layers()[0]
             if setup is None or not layers:
                 return None
-            src = jlens.find_for(self.name)
-            stamp = (src / "lens.safetensors").stat().st_mtime if src is not None else 0
-            key = hashlib.sha1(f"{setup.name}:{stamp}:{layers}".encode()).hexdigest()[:12]
+            # Named by the lens as it was read, not the file as it is now: one replaced since (jlens pull) is written
+            # once it is read again (refresh_lens), never under the new file's name.
+            key = hashlib.sha1(f"{setup.name}:{setup.stamp}:{layers}".encode()).hexdigest()[:12]
             out = scope_dir() / f"jlens-{setup.name}-{key}.bin"
             if not out.exists():
                 out.parent.mkdir(parents=True, exist_ok=True)

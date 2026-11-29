@@ -21,7 +21,7 @@ from typing import Optional
 from .. import config
 
 DS4_REPO = "https://github.com/antirez/ds4"
-DS4_COMMIT = "5379c1c9ac315f1540371b06a3db88491d4059ff"   # what metalscope.patch applies to
+DS4_COMMIT = "b3f50180ec2c7324892be1f50bc83555ccb8d5e7"   # what metalscope.patch applies to
 PATCH = Path(__file__).resolve().parent / "metalscope.patch"
 STAMP = ".metalscope-build.json"
 

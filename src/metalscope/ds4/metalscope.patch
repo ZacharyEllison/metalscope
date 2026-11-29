@@ -1,4 +1,4 @@
-From e93b02dda1f9d70440734d3c787768d2074c3fad Mon Sep 17 00:00:00 2001
+From 7a6ca9ef9b673fb02b314569215ea00ff5dc26bf Mon Sep 17 00:00:00 2001
 From: Nicolas Anastassacos <32364276+nanastassacos@users.noreply.github.com>
 Date: Wed, 21 Oct 2026 23:28:20 +0100
 Subject: [PATCH] metalscope: per-request capture and steering for Qwen3.8 and
@@ -36,7 +36,7 @@ ds4_server_scope.inc and ds4_server_scope_job.inc (server), tests/ds4_scope_test
 The new files (ds4_scope.h, ds4_scope*.inc, ds4_gpu_scope.h, ds4_metal_scope.inc, ds4_server_scope*.inc,
 metal/scope.metal, tests/ds4_scope_test.inc) are contributed under ds4's MIT licence (LICENSE).
 ---
- ds4.c                    | 102 +++++-
+ ds4.c                    | 114 +++++-
  ds4.h                    |   1 +
  ds4_gpu.h                |   2 +
  ds4_gpu_scope.h          |  67 ++++
@@ -44,7 +44,7 @@ metal/scope.metal, tests/ds4_scope_test.inc) are contributed under ds4's MIT lic
  ds4_metal_scope.inc      | 330 +++++++++++++++++
  ds4_scope.h              |  57 +++
  ds4_scope.inc            | 750 +++++++++++++++++++++++++++++++++++++++
- ds4_scope_ds41.inc       | 122 +++++++
+ ds4_scope_ds41.inc       | 123 +++++++
  ds4_scope_qwen4.inc      | 149 ++++++++
  ds4_scope_session.inc    | 531 +++++++++++++++++++++++++++
  ds4_server.c             |  69 +++-
@@ -53,7 +53,7 @@ metal/scope.metal, tests/ds4_scope_test.inc) are contributed under ds4's MIT lic
  metal/scope.metal        | 256 +++++++++++++
  tests/ds4_scope_test.inc | 469 ++++++++++++++++++++++++
  tests/ds4_test.c         |   7 +
- 17 files changed, 3299 insertions(+), 22 deletions(-)
+ 17 files changed, 3308 insertions(+), 26 deletions(-)
  create mode 100644 ds4_gpu_scope.h
  create mode 100644 ds4_metal_scope.inc
  create mode 100644 ds4_scope.h
@@ -67,10 +67,10 @@ metal/scope.metal, tests/ds4_scope_test.inc) are contributed under ds4's MIT lic
  create mode 100644 tests/ds4_scope_test.inc
 
 diff --git a/ds4.c b/ds4.c
-index aafcb44..bfc6ef8 100644
+index ae6767c..6ce9327 100644
 --- a/ds4.c
 +++ b/ds4.c
-@@ -40852,6 +40852,8 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix)
+@@ -40962,6 +40962,8 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix)
      return true;
  }
  
@@ -79,7 +79,7 @@ index aafcb44..bfc6ef8 100644
  #ifdef DS4_HAS_DEEPSEEK41_GPU
  /* =========================================================================
   * DeepSeek V4.1 GPU Graph.
-@@ -40992,6 +40994,7 @@ typedef struct {
+@@ -41122,6 +41124,7 @@ typedef struct {
      ds41_prefill_row carry;
      ds4_gpu_tensor *prefill_tokens;
      ds41_dspark *dspark;
@@ -87,7 +87,7 @@ index aafcb44..bfc6ef8 100644
  #define DS41_FIELD(name, count) ds4_gpu_tensor *name;
      DS41_SCRATCH(DS41_FIELD)
  #undef DS41_FIELD
-@@ -41611,6 +41614,9 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
+@@ -42322,6 +42325,9 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
              m->map, m->size, bias->abs_offset, 0, 0, token,
              DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
              g->route_logits)) return false;
@@ -97,8 +97,8 @@ index aafcb44..bfc6ef8 100644
  #ifdef DS4_ROCM_BUILD
      if (g->streaming) {
          const ds4_gpu_stream_expert_table table = {
-@@ -41698,6 +41704,8 @@ static bool ds41_moe(ds41_gpu_graph *g, const ds4_model *m,
-     return ds41_moe_partial(g, m, l, il, token) && ds41_moe_finish(g, il);
+@@ -42496,13 +42502,26 @@ static bool ds41_graph_encode_logits(ds41_gpu_graph *g, const ds4_model *m, cons
+         ds41_output_projection(g, g->tp_logits_half ? g->tp_logits_half : g->logits, m, w, g->norm, 1);
  }
  
 +#include "ds4_scope_ds41.inc"
@@ -106,10 +106,7 @@ index aafcb44..bfc6ef8 100644
  static bool ds41_graph_logits(ds41_gpu_graph *g, const ds4_model *m,
                               const ds4_weights *w, float *logits) {
      if (!g->valid || !logits || !ds4_gpu_begin_commands()) return false;
-@@ -41705,14 +41713,25 @@ static bool ds41_graph_logits(ds41_gpu_graph *g, const ds4_model *m,
-               ds41_norm(g->norm, g->x, m, w->output_norm) &&
-               ds41_output_projection(g, g->tp_logits_half ? g->tp_logits_half : g->logits,
-                                       m, w, g->norm, 1);
+     bool ok = ds41_graph_encode_logits(g, m, w);
 +    const bool scoped = g->scope && g->scope->pending && scope_tracing(g->scope) && !g->tp_logits_half;
 +    if (ok && scoped) ok = ds41_scope_head(g, m, w);
      if (!ds4_gpu_end_commands()) ok = false;
@@ -128,14 +125,17 @@ index aafcb44..bfc6ef8 100644
 +    return !(g->scope && g->scope->lookup_off);
  }
  
+ /* E4M3 code of q when q is exactly representable (|q| <= 448, three mantissa
+@@ -42705,7 +42724,7 @@ static void ds41_narrow_resident(const ds4_model *m, const ds4_weights *w) {
+ 
  static bool ds41_graph_before_attention(ds41_gpu_graph *g, const ds4_model *m,
                                         const ds4_layer_weights *l, uint32_t il) {
 -    if (ds41_engram_layer(il) && !ds41_image_at(g, g->pos)) {
 +    if (ds41_engram_layer(il) && !ds41_image_at(g, g->pos) && ds41_engram_on(g)) {
          const uint32_t i = il == 1 ? 0 : 1;
-         if (!ds41_matmul(g->engram_kv, m, l->engram_kv, g->engram_rows, true) ||
-             !ds4_gpu_dsv41_engram_add(g->residual, g->engram_kv,
-@@ -41774,7 +41793,7 @@ static bool ds41_hc_mix_batch(ds41_prefill_row *b, const ds4_model *m,
+         const ds4_gpu_tensor *rows = i == 0 ? g->engram_rows : g->engram_rows_b;
+ #ifdef __APPLE__
+@@ -42793,7 +42812,7 @@ static bool ds41_hc_block_input_rows(ds41_prefill_row *b, const ds4_model *m,
  static bool ds41_before_attention_batch(ds41_gpu_graph *g, ds41_prefill_row *b,
                                           const ds4_model *m, const ds4_layer_weights *l,
                                           uint32_t il, uint32_t count) {
@@ -144,9 +144,9 @@ index aafcb44..bfc6ef8 100644
          const uint32_t i = il == 1 ? 0 : 1;
          if (!ds41_matmul_batch(b->engram_kv, m, l->engram_kv, b->engram_rows, count, true) ||
              !ds4_gpu_dsv41_engram_add(b->residual, b->engram_kv,
-@@ -42162,9 +42181,13 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
-         if (!ds4_engram_read(&g->table[i], ids[i], DS4_ENGRAM_COLS, g->rows[i])) return false;
- #endif
+@@ -43337,9 +43356,13 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
+             return false;
+         }
      }
 +    /* metalscope: the previous forward's record if it still waits (a prompt
 +     * token: no output head), before this forward overwrites the staging. */
@@ -158,23 +158,52 @@ index aafcb44..bfc6ef8 100644
      /* Unfused quality kernels bind whole expert tensors. Keep just the current
       * layer mapped, using the same admitted reserve as layer-major prefill. */
      const bool layer_resident = g->streaming && g->quality;
-@@ -42187,6 +42210,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
+@@ -43351,7 +43374,8 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
+                                                    : "DS4_METAL_DISABLE_V41_DECODE_PIPELINE")) &&
+         !getenv(g->tp_world == 2 ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE"
+                                  : "DS4_METAL_DISABLE_V41_DECODE_QUEUE");
+-    const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off();
++    /* metalscope: a scoped forward keeps the head in ds41_graph_logits, where its head stage and record are */
++    const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off() && !g->scope;
+     g->scalar_decode = true;
+     g->rope_tab_pos = 0;
+ #ifdef __APPLE__
+@@ -43388,6 +43412,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
              ok = ds41_graph_layer(g, m, l, il, token);
  #endif
          }
 +        if (ok && g->scope) ok = ds41_scope_layer(g, il);    /* metalscope */
-         /* TP gates already submit ordered, bounded command buffers. Drain
-          * before overwriting the first Engram table's shared input at layer
-          * 14, and before publishing the completed token to the CPU. */
-@@ -42203,6 +42227,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
+         /* TP gates already submit ordered, bounded command buffers; they keep
+          * the layer 13 drain. Drain before publishing the token to the CPU. */
+         const bool drain = !queue_layers || (g->tp_world == 2 && il == 13) ||
+@@ -43422,6 +43447,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model
      if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
      if (layer_resident && !metal_graph_stream_map_decode_static_all(m, w)) ok = false;
      if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
 +    if (ok && g->scope) scope_set_pending(g->scope, &token, 1, g->pos);
-     if (ok && logits) ok = ds41_graph_logits(g, m, w, logits);
-     /* Even a failed GPU layer must finish the reader before this graph (or
-      * a borrowed row graph) can leave scope or reuse its host output rows. */
-@@ -42573,8 +42598,10 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
+     if (ok && logits) ok = queued_head ?
+         ds4_gpu_tensor_read(g->logits, 0, logits, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0 :
+         ds41_graph_logits(g, m, w, logits);
+@@ -43806,7 +43832,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
+     static int suffix_all_off = -1;
+     if (suffix_all_off < 0) suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
+     const bool suffix_all = !suffix_all_off && !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
+-        !g->quality && g->tp_world == 1 && !g->streaming &&
++        !g->quality && g->tp_world == 1 && !g->streaming && !scope_tracing(g->scope) &&   /* metalscope: below */
+         !g->image_count && total_count >= 512u && total_count < 8192u && total_count <= g->carry_cap;
+     const bool wide = total_count > encoder_chunk || suffix_all;
+     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
+@@ -43829,7 +43855,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
+ #endif
+     /* Layer 20 keeps 1 + (n_layer - 21) * 127 rows and replays the 127 before them. */
+     const uint32_t suffix_rows = 1u + (DS4_N_LAYER - 20u) * 127u;
+-    const bool decoder_suffix = suffix_all || (wide && total_count >= suffix_rows &&
++    /* a metalscope trace holds every row of a sweep under 8192 rows at every layer */
++    const bool decoder_suffix = suffix_all || (wide && total_count >= (scope_tracing(g->scope) ? 8192u : suffix_rows) &&
+         !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX"));
+     if ((encoder_only || resume_encoder) && !decoder_suffix) return false;
+     uint32_t (*ids)[2][DS4_ENGRAM_COLS] = g->prefill_ids;
+@@ -43837,8 +43864,10 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      if (!ds41_hash_tokens(g, &next_history, tokens, total_count, &ids[0][0][0]))
          return false;
      const uint32_t initial_start = g->pos;
@@ -185,7 +214,7 @@ index aafcb44..bfc6ef8 100644
      /* The complete current layer is mapped for prefill. Refresh the bounded
       * decode cache from it before advancing to the next layer. */
      row.streaming = false;
-@@ -42750,6 +42777,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
+@@ -44042,6 +44071,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                  ok = ds4_gpu_tensor_copy(g->batch.engram_rows, 0, g->engram_prefetch,
                                           off * bytes, count * bytes) != 0;
              }
@@ -194,7 +223,7 @@ index aafcb44..bfc6ef8 100644
              if (ok && batch_hc)
                  ok = ds41_dspark_capture(g->dspark, il, start, active.residual, count) &&
                      ds41_before_attention_batch(g, &active, m, &w->layer[il], il, count);
-@@ -42819,6 +42848,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
+@@ -44112,6 +44143,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                              active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
                          ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, count, DS4_V41_BF16);
                  }
@@ -203,7 +232,7 @@ index aafcb44..bfc6ef8 100644
                  for (uint32_t t = 0; ok && !batch_hc && t < count; t++) {
  #define DS41_USE_MOE_ROW(name, width) row.name = g->rows_view[t].name;
                      DS41_PREFILL_ROWS(DS41_USE_MOE_ROW)
-@@ -42880,6 +42911,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
+@@ -44177,6 +44210,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      }
      g->pos = initial_start;
      if (ok) { g->pos += total_count; g->history = next_history; g->valid = !encoder_only; }
@@ -211,7 +240,7 @@ index aafcb44..bfc6ef8 100644
      return ok;
  }
  
-@@ -58606,6 +58638,7 @@ typedef struct ds4_qwen4_gpu_graph {
+@@ -60030,6 +60064,7 @@ typedef struct ds4_qwen4_gpu_graph {
      float steer_attn_scale;
      float steer_ffn_scale;
      bool dump_prompt_rows;
@@ -219,21 +248,29 @@ index aafcb44..bfc6ef8 100644
  } ds4_qwen4_gpu_graph;
  
  static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
-@@ -59390,6 +59423,8 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
+@@ -60820,6 +60855,8 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
      return ok;
  }
  
 +#include "ds4_scope_qwen4.inc"
 +
- /* The per-session part of an attention layer for T rows at pos0: cache
-  * appends, pooled block keys and the attention core; the projections before
-  * it and the output projection after it are row-agnostic. */
-@@ -59691,10 +59726,12 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
+ /* Cache update shared by single-session projections and preprojected batch rows. */
+ static bool qwen4_graph_attention_prepare(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                           const ds4_layer_weights *l, uint32_t il,
+@@ -61367,8 +61404,11 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
          }
      }
-     const double t0 = timing ? now_sec() : 0.0;
+     const double t0 = timing ? (inputs_staged ? stage_start : now_sec()) : 0.0;
 +    const uint32_t scope_head = g->scope ? qwen4_scope_begin(g->scope, T, all_rows) : 0u;    /* metalscope */
-     if (!qwen4_graph_stage_inputs(g, m, w, tokens, T)) return false;
+ #ifdef __APPLE__
+-    const bool ple_overlap = !inputs_staged && T == 1 && !getenv("DS4_QWEN4_NO_PLE_OVERLAP");
++    /* metalscope: lookup off stages the n-gram rows up front as before (their history and snapshots), the layers skip them */
++    const bool ple_overlap = !inputs_staged && T == 1 && !getenv("DS4_QWEN4_NO_PLE_OVERLAP") &&
++        !(g->scope && g->scope->lookup_off);
+ #else
+     const bool ple_overlap = false;
+ #endif
+@@ -61377,6 +61417,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
      const double t1 = timing ? now_sec() : 0.0;
      if (!glm_graph_begin_commands_if_needed()) return false;
      bool ok = true;
@@ -241,16 +278,16 @@ index aafcb44..bfc6ef8 100644
      /* DS4_QWEN4_TIMING=2 on prefill batches: sync after each stage group and
       * report GPU ms per group (adds sync overhead; diagnostics only) */
      double prof[6] = {0};
-@@ -59711,7 +59748,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
+@@ -61393,7 +61434,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
      } while (0)
      for (uint32_t il = 0; il < n_trunk && ok; il++) {
          const ds4_layer_weights *l = &w->layer[il];
 -        if (ds4_qwen4_layer_is_ple(il)) {
 +        if (ds4_qwen4_layer_is_ple(il) && !(g->scope && g->scope->lookup_off)) {    /* metalscope: lookup off */
-             ok = qwen4_gemv(g->ple_key, m, l->ple_key, g->ple_emb, T) &&
-                  qwen4_gemv(g->ple_val, m, l->ple_value, g->ple_emb, T) &&
-                  ds4_gpu_qwen4_ple_gate_tensor(g->ple_gated, g->ple_normed, g->R, g->ple_key, g->ple_val,
-@@ -59762,6 +59799,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
+             if (ple_overlap) {
+                 if (il > 0u) ok = ds4_gpu_flush_commands() != 0;
+                 ok = ok && qwen4_graph_stage_ple(g, m, tokens, T, NULL);
+@@ -61449,6 +61490,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                                             (uint64_t)T * DS4_N_EXPERT, il, pos0);
          if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
          if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
@@ -258,7 +295,7 @@ index aafcb44..bfc6ef8 100644
          QWEN4_PROF(5);
          /* Submit this prefix while the host encodes the remaining layers.
           * Flush keeps the same ordered queue and retains pending buffers;
-@@ -59775,6 +59813,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
+@@ -61465,6 +61507,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                  1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
      }
  #undef QWEN4_PROF
@@ -266,16 +303,16 @@ index aafcb44..bfc6ef8 100644
      if (ok && logits_out && all_rows) {
          ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T) &&
               qwen4_gemv(g->logits, m, w->output, g->mixed, T);
-@@ -59792,6 +59831,8 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
-         }
-         if (ok) ok = qwen4_gemv(g->logits, m, w->output, g->mixed, 1);
+@@ -61490,6 +61533,8 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
+         if (ok && g->snap_after_second)
+             ok = ds4_gpu_tensor_copy(g->snap2_tail_R, 0, g->R, row_bytes, row_bytes) != 0;
      }
 +    if (ok && scope_tracing(g->scope))
 +        ok = qwen4_scope_head(g, m, w, logits_out != NULL);
      const double t2 = timing ? now_sec() : 0.0;
      if (!ds4_gpu_end_commands()) ok = false;
      const double t3 = timing ? now_sec() : 0.0;
-@@ -59799,6 +59840,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
+@@ -61497,6 +61542,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
          const uint64_t rows = all_rows ? T : 1u;
          ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
      }
@@ -283,7 +320,7 @@ index aafcb44..bfc6ef8 100644
      if (timing) {
          static double acc[4];
          static int n_calls;
-@@ -61168,6 +61210,12 @@ typedef struct {
+@@ -63008,6 +63054,12 @@ typedef struct {
  struct ds4_session {
      ds4_engine *engine;
      ds4_dist_session *distributed;
@@ -296,7 +333,7 @@ index aafcb44..bfc6ef8 100644
      uint64_t tp_session_id;
      uint64_t glm_reserved_graph_bytes;
  #ifndef DS4_NO_GPU
-@@ -74710,6 +74758,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
+@@ -76796,6 +76848,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
  
  void ds4_session_free(ds4_session *s) {
      if (!s) return;
@@ -304,7 +341,7 @@ index aafcb44..bfc6ef8 100644
      if (s->glm_reserved_graph_bytes && s->engine) {
          s->engine->glm_session_graph_bytes -= s->glm_reserved_graph_bytes;
          s->engine->glm_session_count--;
-@@ -75534,6 +75583,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
+@@ -77624,6 +77677,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
      const ds4_model *m = &e->model;
      const ds4_weights *w = &e->weights;
      if (qwen4_session_replay_if_stale(s, err, errlen) != 0) return -1;
@@ -312,7 +349,7 @@ index aafcb44..bfc6ef8 100644
      const uint32_t pos = g->pos;
      const uint32_t V = DS4_N_VOCAB;
      const int depth = (exact_sampling && temperature > 0.0f) || getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL
-@@ -75625,6 +75675,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
+@@ -77731,6 +77785,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
      if (exact_sampling && temperature > 0.0f) {
          if (!s->sample_probs) s->sample_probs = xmalloc((size_t)V * sizeof(s->sample_probs[0]));
          if (!rng || !sample_build_probabilities(rows, V, temperature, top_k, top_p, min_p, s->sample_probs)) {
@@ -320,7 +357,7 @@ index aafcb44..bfc6ef8 100644
              if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: target distribution failed");
              s->checkpoint_valid = false;
              return -1;
-@@ -75633,6 +75684,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
+@@ -77739,6 +77794,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
          if (!accept) {
              replacement = speculative_point_replacement(s, d, rng);
              if (replacement < 0) {
@@ -328,7 +365,7 @@ index aafcb44..bfc6ef8 100644
                  if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: replacement sampling failed");
                  s->checkpoint_valid = false;
                  return -1;
-@@ -75644,6 +75696,12 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
+@@ -77750,6 +77806,12 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
          if (accept2) s->qwen4_reject2_streak = 0u;
          else if (accept) s->qwen4_reject2_streak++;
      }
@@ -341,7 +378,7 @@ index aafcb44..bfc6ef8 100644
      if (qwen4_spec_trace()) {
          fprintf(stderr, "ds4: spec pos %u token %d draft %d %s%s\n", pos, first_token, d,
                  accept ? "accept" : "reject", deep ? (accept2 ? " +accept2" : " +reject2") : "");
-@@ -76717,6 +76775,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
+@@ -78823,6 +78885,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
          snprintf(err, errlen, "interrupted");
          return DS4_SESSION_SYNC_INTERRUPTED;
      }
@@ -349,7 +386,7 @@ index aafcb44..bfc6ef8 100644
      if (s->distributed) {
          const ds4_tokens *checkpoint = s->checkpoint_valid ? &s->checkpoint : NULL;
          return ds4_dist_session_sync(s->distributed,
-@@ -76866,6 +76925,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
+@@ -79058,6 +79121,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
              s->checkpoint_valid = false;
          }
          bool pending_logits = false, interrupted = false, decoder_pending = false;
@@ -357,7 +394,7 @@ index aafcb44..bfc6ef8 100644
          ds41_encoder_residency encoder = {0};
          ds41_encoder_acquire(g, &e->model, &e->weights,
              (uint32_t)(prompt->len - s->checkpoint.len), &encoder, s->cancel, s->cancel_ud);
-@@ -76875,14 +76935,21 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
+@@ -79067,14 +79131,21 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                  break;
              }
              const uint32_t remaining = (uint32_t)(prompt->len - i);
@@ -384,7 +421,7 @@ index aafcb44..bfc6ef8 100644
                  remaining - count >= 8192u &&
                  !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
                  !getenv("DS4_METAL_DISABLE_V41_DEFER_DECODER");
-@@ -76898,7 +76965,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
+@@ -79090,7 +79161,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                      defer_decoder, decoder_pending) :
                   ds41_graph_prefill(g, &e->model, &e->weights, prompt->v + i, count,
                      s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud)) :
@@ -394,7 +431,7 @@ index aafcb44..bfc6ef8 100644
              if (!ok) {
                  ds41_encoder_release(g, &e->model, &encoder);
                  s->checkpoint_valid = false;
-@@ -78895,6 +78963,7 @@ static void ds4_session_prepare_support_draft(ds4_session *s,
+@@ -81087,6 +81159,7 @@ static void ds4_session_prepare_support_draft(ds4_session *s,
  static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                       char *err, size_t errlen) {
      if (!s) return 1;
@@ -402,7 +439,7 @@ index aafcb44..bfc6ef8 100644
  #ifndef DS4_NO_GPU
      s->dspark_rewind_end = 0;
  #endif
-@@ -79803,6 +79872,7 @@ static bool ds41_sessions_batch_supported(ds4_decode_item *items, int count,
+@@ -81995,6 +82068,7 @@ static bool ds41_sessions_batch_supported(ds4_decode_item *items, int count,
              (cuda ? !ds41_cuda_row_batch_supported(&s->ds41_graph, &e->weights) : s->ds41_graph.streaming) ||
              s->ds41_graph.imatrix || s->ds41_graph.quality ||
              !s->ds41_graph.valid || s->ds41_graph.image_count ||
@@ -410,8 +447,8 @@ index aafcb44..bfc6ef8 100644
              s->ds41_graph.pos != (uint32_t)s->checkpoint.len) return false;
          /* Smaller TP batches lose to ordered decode. Single-host execution
           * starts at two; the network crossover is backend-specific. */
-@@ -80618,7 +80688,7 @@ static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int c
-             g->vis_span_count != 0 || (speculative && !g->mtp_R) ||
+@@ -82817,7 +82891,7 @@ static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int c
+              g->mtp_tail_pos + 1u != g->pos || g->mtp_pos + 1u < g->pos)) ||
              g->snap_after_first || g->snap_after_second ||
              g->steer_attn_scale != 0.0f || g->steer_ffn_scale != 0.0f ||
 -            g->dump_prompt_rows) {
@@ -419,7 +456,7 @@ index aafcb44..bfc6ef8 100644
              return false;
          }
      }
-@@ -87238,6 +87308,8 @@ void ds4_session_invalidate(ds4_session *s) {
+@@ -89478,6 +89552,8 @@ void ds4_session_invalidate(ds4_session *s) {
  #endif
  }
  
@@ -428,7 +465,7 @@ index aafcb44..bfc6ef8 100644
  /* Internal state-only restore. The coordinator must replay from this prefix
   * before sampling; the TP worker acknowledges it before any gated eval. */
  int ds4_session_restore_speculative_prefix(ds4_session *s, int pos) {
-@@ -87370,10 +87442,13 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
+@@ -89610,10 +89686,13 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
              if (mirror) ds4_session_invalidate(s);
              return false;
          }
@@ -443,7 +480,7 @@ index aafcb44..bfc6ef8 100644
  #endif
  }
  
-@@ -87382,6 +87457,7 @@ void ds4_session_rewind(ds4_session *s, int pos) {
+@@ -89622,6 +89701,7 @@ void ds4_session_rewind(ds4_session *s, int pos) {
      if (pos < 0) pos = 0;
      if (pos >= s->checkpoint.len) return;
      if (ds4_session_rewind_speculative(s, pos)) return;
@@ -464,10 +501,10 @@ index 7fd0011..e053ba1 100644
  void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn fn, void *ud);
  /* UI-only progress. It may report fine-grained progress inside a prefill chunk;
 diff --git a/ds4_gpu.h b/ds4_gpu.h
-index 2965aef..037f36a 100644
+index b132328..7aea745 100644
 --- a/ds4_gpu.h
 +++ b/ds4_gpu.h
-@@ -2567,6 +2567,8 @@ int ds4_gpu_directional_steering_project_tensor(
+@@ -2702,6 +2702,8 @@ int ds4_gpu_directional_steering_project_tensor(
          uint32_t                rows,
          float                   scale);
  
@@ -550,10 +587,10 @@ index 0000000..a5f7160
 +
 +#endif
 diff --git a/ds4_metal.m b/ds4_metal.m
-index f113c2d..317303e 100644
+index e970477..fb3665d 100644
 --- a/ds4_metal.m
 +++ b/ds4_metal.m
-@@ -4786,6 +4786,7 @@ static int ds4_gpu_model_map_log_enabled(void) {
+@@ -4907,6 +4907,7 @@ static int ds4_gpu_model_map_log_enabled(void) {
          @[@"DS4_METAL_SET_ROWS_SOURCE",   @"metal/set_rows.metal"],
          @[@"DS4_METAL_QWEN4_SOURCE",      @"metal/qwen4.metal"],
          @[@"DS4_METAL_QWEN4_VISION_SOURCE", @"metal/qwen4_vision.metal"],
@@ -561,7 +598,7 @@ index f113c2d..317303e 100644
      ];
  
      NSMutableString *source = [NSMutableString stringWithString:base];
-@@ -31327,6 +31328,8 @@ int ds4_gpu_directional_steering_project_tensor(
+@@ -32777,6 +32778,8 @@ int ds4_gpu_directional_steering_project_tensor(
      return 1;
  }
  
@@ -1727,10 +1764,10 @@ index 0000000..f4c5d21
 +#endif /* DS4_NO_GPU */
 diff --git a/ds4_scope_ds41.inc b/ds4_scope_ds41.inc
 new file mode 100644
-index 0000000..ae49fd1
+index 0000000..bdf5920
 --- /dev/null
 +++ b/ds4_scope_ds41.inc
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,123 @@
 +/* metalscope's DeepSeek V4.1 graph hooks (ds4_scope.inc), included by ds4.c
 + * after ds41_moe. */
 +
@@ -1785,7 +1822,8 @@ index 0000000..ae49fd1
 +
 +/* After decode layer il: steer the layer's output (then keep the residual's
 + * BF16 rounding), stage its stream norms and what it changed in them, its row
-+ * and collapse weights. */
++ * and collapse weights (the head of the layer's split, where the next layer
++ * reads them: g->pre holds them only after the last layer). */
 +static bool ds41_scope_layer(ds41_gpu_graph *g, uint32_t il) {
 +    ds4_scope *sc = g->scope;
 +    uint32_t steered = 0;
@@ -1793,7 +1831,7 @@ index 0000000..ae49fd1
 +              (!steered || ds41_bf16(g->residual, DS4_N_HC * DS4_N_EMBD));
 +    if (ok && scope_tracing(sc) && il < sc->n_layer)
 +        ok = scope_resid(sc, il, 0, g->residual, 1, g->pos, 1) &&
-+             ds4_gpu_tensor_copy(sc->pre, (uint64_t)il * DS4_N_HC * 4u, g->pre, 0, DS4_N_HC * 4u);
++             ds4_gpu_tensor_copy(sc->pre, (uint64_t)il * DS4_N_HC * 4u, g->ffn_split, 0, DS4_N_HC * 4u);
 +    return ok;
 +}
 +
@@ -2546,7 +2584,7 @@ index 0000000..a5782a4
 +static void scope_session_free(ds4_session *s) { (void)s; }
 +#endif /* DS4_NO_GPU */
 diff --git a/ds4_server.c b/ds4_server.c
-index b88aa44..ef91843 100644
+index 681f333..159741c 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -795,6 +795,8 @@ static bool responses_live_has_call_id(server *s, const char *id);
@@ -2577,7 +2615,7 @@ index b88aa44..ef91843 100644
      memset(r, 0, sizeof(*r));
  }
  
-@@ -5558,7 +5565,9 @@ bad:
+@@ -5578,7 +5585,9 @@ bad:
      return false;
  }
  
@@ -2588,7 +2626,7 @@ index b88aa44..ef91843 100644
      json_ws(p);
      if (**p == '"') return json_string(p, out);
      if (**p != '[') {
-@@ -5568,6 +5577,7 @@ static bool parse_prompt(const char **p, char **out) {
+@@ -5588,6 +5597,7 @@ static bool parse_prompt(const char **p, char **out) {
      }
      (*p)++;
      json_ws(p);
@@ -2596,7 +2634,7 @@ index b88aa44..ef91843 100644
      if (**p == '"') {
          if (!json_string(p, out)) return false;
      } else {
-@@ -5594,6 +5604,8 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
+@@ -5614,6 +5624,8 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
      r->model_syntax = server_model_syntax_for_engine(e);
      const char *p = body;
      char *prompt = NULL;
@@ -2605,7 +2643,7 @@ index b88aa44..ef91843 100644
      bool got_thinking = false;
      bool thinking_enabled = true;
      ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
-@@ -5613,13 +5625,14 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
+@@ -5633,13 +5645,14 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
          p++;
          if (!strcmp(key, "prompt")) {
              char *tmp = NULL;
@@ -2621,7 +2659,7 @@ index b88aa44..ef91843 100644
          } else if (!strcmp(key, "model")) {
              if (!json_string_replace(&p, &r->model)) {
                  free(key);
-@@ -5710,8 +5723,9 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
+@@ -5730,8 +5743,9 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
          json_ws(&p);
      }
      if (*p != '}') goto bad;
@@ -2632,7 +2670,7 @@ index b88aa44..ef91843 100644
          request_free(r);
          return false;
      }
-@@ -5719,6 +5733,13 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
+@@ -5739,6 +5753,13 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
      if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
      r->think_mode = ds4_think_mode_for_context(
          think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
@@ -2646,7 +2684,7 @@ index b88aa44..ef91843 100644
      chat_msgs msgs = {0};
      chat_msg sys = {0};
      sys.role = xstrdup("system");
-@@ -5737,6 +5758,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
+@@ -5757,6 +5778,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
      return true;
  bad:
      free(prompt);
@@ -2654,7 +2692,7 @@ index b88aa44..ef91843 100644
      snprintf(err, errlen, "invalid JSON request");
      request_free(r);
      return false;
-@@ -11262,6 +11284,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
+@@ -11283,6 +11305,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                              uint8_t cache_text_ext,
                                              const char *cache_text_key) {
      if (!s || !slot) return false;
@@ -2662,7 +2700,7 @@ index b88aa44..ef91843 100644
      char err[160] = {0};
      ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
      pthread_mutex_lock(&s->inference_mu);
-@@ -11430,6 +11453,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -11451,6 +11474,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
      if (!s || !slot) return 0;
      if (loaded_path_out) *loaded_path_out = NULL;
      if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
@@ -2670,7 +2708,7 @@ index b88aa44..ef91843 100644
      ds4_kvstore_load_result lr = {0};
      ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
      pthread_mutex_lock(&s->inference_mu);
-@@ -11457,7 +11481,7 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
+@@ -11478,7 +11502,7 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                               ds4_tokens *effective_prompt,
                               char **loaded_path_out,
                               uint8_t *loaded_ext_flags_out) {
@@ -2679,7 +2717,7 @@ index b88aa44..ef91843 100644
                                    effective_prompt,
                                    loaded_path_out,
                                    loaded_ext_flags_out,
-@@ -11612,7 +11636,8 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
+@@ -11633,7 +11657,8 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                                                         req->images,
                                                         req->image_count))
          return pr;
@@ -2689,7 +2727,7 @@ index b88aa44..ef91843 100644
      const size_t plen = ptext ? strlen(ptext) : 0;
  
      /* Visible tiers use upstream 81a7658 normalization: image markers carry
-@@ -12571,7 +12596,9 @@ static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
+@@ -12593,7 +12618,9 @@ static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
      ds4_tokens target = {0};
      build_prompt_from_exact_prefix_and_text_suffix(s->engine, live, suffix, &target);
      const int before = ds4_session_pos(slot->session);
@@ -2699,7 +2737,7 @@ index b88aa44..ef91843 100644
      if (ok && tokens_appended) {
          int delta = ds4_session_pos(slot->session) - before;
          *tokens_appended = delta > 0 ? delta : 0;
-@@ -13703,8 +13730,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -13725,8 +13752,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      ds4_session_set_progress(slot->session, server_progress_cb, &progress);
      ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
  
@@ -2711,7 +2749,7 @@ index b88aa44..ef91843 100644
          s->kv.enabled &&
          prompt_for_sync->len >= s->kv.opt.min_tokens &&
          s->kv.opt.cold_max_tokens > 0 &&
-@@ -13980,13 +14009,17 @@ decode_again:
+@@ -14002,13 +14031,17 @@ decode_again:
              finish = "stop";
              stop_detail = "stop token";
              stop_token = token;
@@ -2730,7 +2768,7 @@ index b88aa44..ef91843 100644
              ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
              getenv("DS4_MTP_SPEC_DISABLE") == NULL)
          {
-@@ -14007,7 +14040,7 @@ decode_again:
+@@ -14029,7 +14062,7 @@ decode_again:
                  finish = "error";
                  break;
              }
@@ -2739,7 +2777,7 @@ index b88aa44..ef91843 100644
                     max_tokens - completion >= 2 && !j->req.ignore_eos &&
                     (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                     getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
-@@ -14046,6 +14079,7 @@ decode_again:
+@@ -14068,6 +14101,7 @@ decode_again:
                  stop_detail = "stop token";
                  stop_token = token;
                  stop_decode = true;
@@ -2747,7 +2785,7 @@ index b88aa44..ef91843 100644
                  break;
              }
  
-@@ -14053,6 +14087,7 @@ decode_again:
+@@ -14075,6 +14109,7 @@ decode_again:
              char *piece = ds4_token_text(s->engine, token, &piece_len);
              completion++;
              kept++;
@@ -2755,7 +2793,7 @@ index b88aa44..ef91843 100644
  
              trace_piece(s, trace_id, piece, piece_len);
              buf_append(&text, piece, piece_len);
-@@ -14748,6 +14783,8 @@ decode_again:
+@@ -14770,6 +14805,8 @@ decode_again:
      ds4_tokens_free(&effective_prompt);
  }
  
@@ -2764,7 +2802,7 @@ index b88aa44..ef91843 100644
  /* Keep cancellation installed for the entire request, including every early
   * return in the large protocol/generation path. The callback is cleared before
   * the client thread can destroy its stack-owned job. */
-@@ -14757,7 +14794,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
+@@ -14779,7 +14816,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
      pthread_mutex_unlock(&s->model_mu);
  
      ds4_session_set_cancel(slot->session, job_cancelled, j);
@@ -2775,7 +2813,7 @@ index b88aa44..ef91843 100644
      ds4_session_set_cancel(slot->session, NULL, NULL);
  
      pthread_mutex_lock(&s->model_mu);
-@@ -15311,6 +15350,11 @@ static void *client_main(void *arg) {
+@@ -15338,6 +15377,11 @@ static void *client_main(void *arg) {
          http_request_free(&hr);
          goto done;
      }
@@ -2787,7 +2825,7 @@ index b88aa44..ef91843 100644
  
      request req;
      char err[160];
-@@ -15333,6 +15377,7 @@ static void *client_main(void *arg) {
+@@ -15360,6 +15404,7 @@ static void *client_main(void *arg) {
          http_request_free(&hr);
          goto done;
      }
@@ -2795,7 +2833,7 @@ index b88aa44..ef91843 100644
      if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
      http_request_free(&hr);
      if (!ok) {
-@@ -15681,6 +15726,12 @@ static server_config parse_options(int argc, char **argv) {
+@@ -15708,6 +15753,12 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
              c.mixed_prefill_quantum =
                  parse_int_arg(need_arg(&i, argc, argv, arg), arg);
@@ -3964,10 +4002,10 @@ index 0000000..0f013ce
 +}
 +#endif
 diff --git a/tests/ds4_test.c b/tests/ds4_test.c
-index aed7730..b9e303b 100644
+index 684cfbe..b359b13 100644
 --- a/tests/ds4_test.c
 +++ b/tests/ds4_test.c
-@@ -5241,6 +5241,8 @@ static void test_metal_router_weights_batch_exact(void) {
+@@ -5243,6 +5243,8 @@ static void test_metal_router_weights_batch_exact(void) {
  }
  #endif
  
@@ -3976,7 +4014,7 @@ index aed7730..b9e303b 100644
  static void test_metal_kernel_group(void) {
      test_metal_f16_matvec_fast_nr0_4();
      test_metal_f16_prefill_matmul();
-@@ -5267,6 +5269,9 @@ static void test_metal_kernel_group(void) {
+@@ -5269,6 +5271,9 @@ static void test_metal_kernel_group(void) {
      test_metal_hc_rms_scale_project_f16_exact();
      test_metal_router_simd_finalize_exact();
      test_metal_router_weights_batch_exact();
@@ -3986,7 +4024,7 @@ index aed7730..b9e303b 100644
  #endif
  }
  
-@@ -7309,6 +7314,8 @@ static void test_dspark_verify_depth(void) {
+@@ -7311,6 +7316,8 @@ static void test_dspark_verify_depth(void) {
  #endif
  
  static void test_server_unit_group(void) {

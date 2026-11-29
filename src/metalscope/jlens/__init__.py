@@ -9,13 +9,14 @@ final norm + LM head, so the readout is our adapter's readout applied to
 
 Lenses live in ``~/.metalscope/models/<checkpoint>/lenses/<name>/``: a lens is the checkpoint's (models.py) whose
 folder holds it. Its lens.json's ``checkpoint`` records the one it was made for, written by whatever writes the lens
-(``save``, ``/jlens learn``, scripts/convert_lens.py). The checkpoint's checkpoint.json names the lens it reads
-(``use`` switches, for every served name of it; ``use("logit")`` turns it off, back to the logit lens). With no
-choice recorded, a checkpoint that has exactly one lens reads it.
+(``save``, ``/jlens learn``, scripts/convert_lens.py, ``jlens pull``: share.pull_lens). The checkpoint's
+checkpoint.json names the lens it reads (``use`` switches, for every served name of it; ``use("logit")`` turns it
+off, back to the logit lens). With no choice recorded, a checkpoint that has exactly one lens reads it.
 
     lens.safetensors   "J.<layer>" -> [d_model, d_model] float16 ([hidden, hc * hidden] for hyper-connection streams,
                        [hidden, n * hidden] for Inkling 2's state at a visit: fit.py)
-    lens.json          {source, hf_model, n_prompts, d_model, layers, checkpoint[, learned_for, heldout, corpus]}
+    lens.json          {source, hf_model, n_prompts, d_model, layers, checkpoint[, learned_for, heldout, corpus]
+                       [, fitted_on, package, origin: a pulled lens's, share.pull_lens]}
 
 ``scripts/convert_lens.py`` converts the reference ``.pt`` format (needs torch,
 so it runs outside oMLX).
@@ -90,8 +91,8 @@ def lens_meta(d: Path) -> dict:
 
 def lens_dirs(model: Optional[str] = None) -> list[Path]:
     """The lens directories (ones with lens.safetensors) of the model's checkpoint, by name; with no model, every
-    checkpoint's."""
-    found = models.models_dir().glob("*/lenses/*") if model is None else lenses_dir(model).glob("*")
+    checkpoint's. Not dot folders (a lens pull's, share._swap)."""
+    found = models.models_dir().glob("*/lenses/[!.]*") if model is None else lenses_dir(model).glob("[!.]*")
     return sorted(d for d in found if (d / "lens.safetensors").exists())
 
 
@@ -120,7 +121,8 @@ def candidates(model_name: str) -> list[dict]:
     out = []
     for d in lens_dirs(model_name):
         meta = lens_meta(d)
-        why = "in use" if d == current else "learned for it" if meta.get("learned_for") else "its lens"
+        why = ("in use" if d == current else "pulled" if meta.get("package") else "learned for it" if meta.get("learned_for")
+               else "its lens")
         h = meta.get("heldout") or {}
         out.append(dict(name=d.name, path=str(d), in_use=d == current, why=why, source=meta.get("source"),
                         n_prompts=meta.get("n_prompts"), learned_for=meta.get("learned_for"), fitted=meta.get("fitted"),
@@ -173,9 +175,8 @@ def use(lens: str, model_name: str) -> dict:
     ``LOGIT``: the checkpoint reads through the logit lens (``jlens`` kept). ``lens`` ``JLENS``: the model's J-lens
     (``pick_jlens``). ValueError when ``lens`` is not a lens directory of this checkpoint or is not as wide as it,
     or for ``JLENS`` when the model has none."""
-    import re
     name = config.short_name(model_name)
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", lens or ""):
+    if not models.NAME_RE.fullmatch(lens or ""):
         raise ValueError(f"not a lens name: {lens!r}")
     if lens == JLENS:
         lens = pick_jlens(name)
@@ -266,9 +267,11 @@ def norm_gain(model) -> Optional[mx.array]:
 
 @dataclass
 class LensSetup:
-    """The J-lens a tracer reads: the lens and its directory's name."""
+    """The J-lens a tracer reads: the lens, its directory's name and its lens.safetensors's mtime when it was read
+    (ds4 names the file it writes of it by that: a lens replaced since is not this one)."""
     lens: Lens
     name: str = ""
+    stamp: float = 0.0
 
 
 def setup_for(model_name: str) -> Optional[LensSetup]:

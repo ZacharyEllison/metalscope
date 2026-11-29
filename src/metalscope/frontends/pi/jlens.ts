@@ -15,7 +15,7 @@ import { NAME, f3, offer, seeHelp } from "./args.ts";
 export interface LensCandidate {
 	name: string;
 	in_use: boolean;
-	why: string;                       // in use · learned for it · its lens
+	why: string;                       // in use · pulled · learned for it · its lens
 	n_prompts?: number | null;
 	learned_for?: string | null;
 	fitted?: string | null;

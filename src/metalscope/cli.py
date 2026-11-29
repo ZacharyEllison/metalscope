@@ -29,6 +29,7 @@ The J-lens (in Pi: /jlens):
     metalscope jlens status [NAME]      a model's J-lens, the other lenses ranked
     metalscope jlens on|off NAME        the J-lens on, or the logit lens alone
     metalscope jlens use NAME LENS      make lenses/LENS the model's J-lens
+    metalscope jlens pull DIR|OWNER/REPO[@REV] SERVED   place a shared lens for SERVED (only its shape is checked)
     metalscope jlens learn NAME [PATH] --until HH:MM | --windows N
                                         fit one as a job; the model is unloaded until then
 
@@ -254,6 +255,19 @@ def cmd_jlens(args) -> None:
             raise SystemExit("--until HH:MM or --windows N: when to stop (the model is unloaded until then)")
         from .learn import command
         command.main_lens_learn(args)
+        return
+    if args.action == "pull":
+        from . import share
+        try:
+            out = share.pull_lens(args.source, args.name)
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}")
+        name, lens = config.short_name(args.name), out["lens"]
+        did = dict(placed="pulled", replaced="pulled another version of", unchanged="already there:")[out["outcome"]]
+        print(f"{did} lens {lens} from {share.source_text(out['source'])} for {name} (checkpoint {out['checkpoint']})")
+        print(f"  {out['path']}")
+        print(f"  {name} reads it when the server next loads it; metalscope jlens use {name} {lens} now" if out["reads"]
+              else f"  {name} reads {out['was'] or 'the logit lens'}; metalscope jlens use {name} {lens} switches to it")
         return
     # use, on and off: on and off are the server's names for the model's J-lens and for the logit lens alone
     # (jlens.JLENS, jlens.LOGIT).
@@ -825,7 +839,7 @@ def main(argv=None) -> None:
     p.add_argument("action", nargs="?", choices=["cancel"])
     p.add_argument("job", nargs="?", help="job id (default: the running job)")
     p = sub.add_parser("jlens", help="the Jacobian lens (J-lens): a model's lens (status), fitting a new lens (learn), "
-                                     "switching (use), turning it off and on")
+                                     "pulling a shared one (pull), switching (use), turning it off and on")
     p.set_defaults(func=cmd_jlens)
     lens_sub = p.add_subparsers(dest="action", required=True)
     lens_sub.add_parser("status", help="a model's J-lens, the other lenses ranked").add_argument(
@@ -842,6 +856,12 @@ def main(argv=None) -> None:
     sp = _model_cmd(lens_sub, "use", help="make a lens directory the served model's J-lens")
     sp.add_argument("lens", help="the lens directory's name under lenses/ (metalscope jlens status NAME lists them); "
                                  "metalscope jlens off|on NAME turns the J-lens off (the logit lens alone) or back on")
+    sp = lens_sub.add_parser("pull", help="a shared lens (a lens folder's lens.safetensors and lens.json) placed for a "
+                                          "served model: only its shape is checked against the model")
+    sp.add_argument("source", metavar="DIR|OWNER/REPO[@REV]",
+                    help="a lens folder, or a Hugging Face repo at a branch, tag or commit (default: its default "
+                         "branch; needs huggingface_hub); its name is the lens's")
+    sp.add_argument("name", metavar="SERVED", help="the served model to use it with (as clients see it)")
     _model_cmd(lens_sub, "off", help="turn the served model's J-lens off: traces read the logit lens alone")
     _model_cmd(lens_sub, "on", help="turn the served model's J-lens back on: the one it used last, else the best scored")
     p = sub.add_parser("traces", help="saved traces: total and budget, set the budget (keep), free space now (prune), "

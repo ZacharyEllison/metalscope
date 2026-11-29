@@ -941,6 +941,31 @@ def test_a_ds4_tracer_reads_its_checkpoints_j_lens(monkeypatch):
     assert t2.lens is None and t2.jlens_file() is None
 
 
+def test_a_ds4_lens_replaced_on_disk_is_written_for_ds4_once_it_is_read_again():
+    """ds4's file of the lens is named by the lens as it was read: a lens replaced since (jlens pull) is not written
+    under the new file's name until it is read; and a lens with one layer of another width is not read at all."""
+    import os
+
+    import mlx.core as mx
+
+    from metalscope import jlens as J
+
+    d = J.lenses_dir("swap-ds4") / "tiny"
+    J.save(J.Lens({l: mx.full((E, HC * E), 0.01) for l in range(6)}, dict(checkpoint="swap-ds4")), d)
+    t = Ds4Tracer("swap-ds4", Tok(), "qwen4", L, HC, E, K_EXP, N_EXP, gguf=Path("x.gguf"))
+    t.install(None)
+    old = t.jlens_file()
+    J.save(J.Lens({l: mx.full((E, HC * E), 0.02) for l in range(6)}, dict(checkpoint="swap-ds4")), d)
+    os.utime(d / "lens.safetensors", (1e9, 1e9))                  # another mtime, whatever the clock's resolution
+    assert t.jlens_file() == old                                  # the lens in memory, under its own name
+    t.refresh_lens()
+    new = t.jlens_file()
+    assert new != old and new.read_bytes() != old.read_bytes()
+    # One layer of another width (Inkling 2's lenses are per visit; ds4 reads one width): not read.
+    J.save(J.Lens({0: mx.full((E, HC * E), 0.01), 1: mx.full((E, E), 0.01)}, dict(checkpoint="swap-ds4")), d)
+    assert t.refresh_lens() is None and t.jlens_file() is None
+
+
 def test_mtp_verify_rows_and_an_unknown_record_leave_the_reply_tokens(tmp_path):
     """Qwen3.8's MTP on ds4: the verify at 3 keeps 11 and 12, and the model's own 14 is fed at 5. A record with a tag
     the reader does not know is skipped by its length, so the trace and the live stream hold the reply tokens."""
