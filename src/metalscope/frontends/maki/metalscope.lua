@@ -95,14 +95,22 @@ local function current_model()
   return nil
 end
 
-local function start_model(name)
+local last_started
+
+local function start_model(name, force)
   if not name or name == "" then
     flash("metalscope: name a model: /scope start MODEL")
+    return
+  end
+  local current = maki.model.get()
+  if not force and current and current.spec == SLUG .. "/" .. name then
+    flash("metalscope: " .. name .. " is already the session model")
     return
   end
   flash("metalscope: starting " .. name .. " (this can take minutes)")
   run({ "omlx", name }, function(_, code)
     if code == 0 then
+      last_started = name
       maki.model.set(SLUG .. "/" .. name)
       flash("metalscope: " .. name .. " is ready")
     else
@@ -680,21 +688,22 @@ maki.api.register_command({
         end,
       })
       if not id then flash("metalscope: could not run " .. command) end
-    elseif action == nil or action == "start" then
-      start_model(words[2] or default_model or current_model())
+    elseif action == nil then
+      flash("metalscope: /scope board · view · start [MODEL] · stop · status · on|off")
+    elseif action == "start" then
+      start_model(words[2] or default_model or current_model(), words[2] ~= nil)
     else
-      start_model(action)                                -- /scope MODEL
+      start_model(action, true)                          -- /scope MODEL
     end
   end,
 })
 
 -- Picking a metalscope model in /model starts it, as the Pi extension does.
-local last_started
 maki.api.create_autocmd({ "ModelChanged" }, {
   callback = function()
     local model = maki.model.get()
     if not model or model.provider ~= SLUG or model.id == last_started then return end
     last_started = model.id
-    start_model(model.id)
+    start_model(model.id, true)
   end,
 })
