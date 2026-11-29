@@ -316,7 +316,7 @@ local function stop_live()
 end
 
 local function start_live()
-  if live.job or not live.enabled then return end
+  if live.job or live.starting or not live.enabled then return end
   if not maki.fn.executable("curl") then
     flash("metalscope: curl is not on PATH")
     live.enabled = false
@@ -329,30 +329,42 @@ local function start_live()
     cmd[#cmd + 1] = "Authorization: Bearer " .. key
   end
   cmd[#cmd + 1] = base_url .. "/scope/api/live?client=" .. CLIENT .. "&experts=1&lens=1&writes=1"
-  local id, err = maki.fn.jobstart(cmd, {
-    scope = "plugin",                                  -- the stream outlives the /scope command
-    on_stdout = function(_, line)
-      if type(line) ~= "string" then return end
-      local payload = line:match("^data:%s*(.+)$")
-      if not payload then return end
-      local ev = decode(payload)
-      if ev then on_event(ev) end
-    end,
-    on_exit = function()
-      live.job = nil
-      if live.enabled then
-        maki.async.spawn(function()
-          maki.async.sleep(2000)
-          if live.enabled then start_live() end
-        end)
-      end
-    end,
-  })
-  if not id then
-    flash("metalscope live: " .. tostring(err))
-  else
+  live.starting = true
+  -- The job belongs to this task, which outlives the /scope command; it stays until the view is off.
+  maki.async.spawn(function()
+    local id, err = maki.fn.jobstart(cmd, {
+      scope = "plugin",                                -- when the host honours it; this task is the fallback
+      on_stdout = function(_, line)
+        if type(line) ~= "string" then return end
+        local payload = line:match("^data:%s*(.+)$")
+        if not payload then return end
+        local ev = decode(payload)
+        if ev then on_event(ev) end
+      end,
+      on_exit = function()
+        live.job = nil
+        if live.enabled then
+          maki.async.spawn(function()
+            maki.async.sleep(2000)
+            if live.enabled then start_live() end
+          end)
+        end
+      end,
+    })
+    live.starting = false
+    if not id then
+      flash("metalscope live: " .. tostring(err))
+      return
+    end
     live.job = id
-  end
+    while live.enabled and live.job == id do
+      maki.async.sleep(500)
+    end
+    if live.job == id then
+      pcall(maki.fn.jobstop, id)
+      live.job = nil
+    end
+  end)
 end
 
 local function toggle_view()
